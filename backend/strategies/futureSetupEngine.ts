@@ -32,6 +32,23 @@ export const REQUIRED_CLOSED_CANDLES: Record<EntryTimeframeKey, number> = {
   '15m': 60,
 };
 
+export const SETUP_EXPIRY_HOURS: Record<string, number> = {
+  '15m': 2,
+  '30m': 4,
+  '1h': 12,
+  '4h': 36,
+  '1d': 72,
+};
+
+export function getSetupExpiryDurationHours(timeframe?: string): number {
+  const tf = (timeframe || '1h').toLowerCase().trim();
+  return SETUP_EXPIRY_HOURS[tf] ?? 12;
+}
+
+export function getSetupExpiryDurationMs(timeframe?: string): number {
+  return getSetupExpiryDurationHours(timeframe) * 60 * 60 * 1000;
+}
+
 export interface MultiTimeframeCandles {
   '1d'?: Candle[];
   '4h'?: Candle[];
@@ -797,6 +814,8 @@ export class FutureSetupEngine {
         },
         status: 'WATCHING',
         createdAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + getSetupExpiryDurationMs(entrySelection.tf)).toISOString(),
+        expiryDurationHours: getSetupExpiryDurationHours(entrySelection.tf),
         productId: product.id,
         timeframe: entrySelection.tf,
         source: 'DualStrategyEngine',
@@ -815,7 +834,7 @@ export class FutureSetupEngine {
         contractValue: params.contractValue,
         tickSize: params.tickSize,
         fundingRateAtSignal: params.fundingPct,
-        invalidationCondition: `Expires after 2 closed ${entrySelection.tf} candles, SL touched, drift > 1xATR, or ADX < ${params.adxTrendMin}`,
+        invalidationCondition: `Waits ${getSetupExpiryDurationHours(entrySelection.tf)}h (${entrySelection.tf.toUpperCase()}) for entry price trigger; if unfilled after ${getSetupExpiryDurationHours(entrySelection.tf)}h, expires & re-scans fresh market data.`,
       };
 
       return {
@@ -1152,6 +1171,8 @@ export class FutureSetupEngine {
         },
         status: 'WATCHING',
         createdAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + getSetupExpiryDurationMs(entrySelection.tf)).toISOString(),
+        expiryDurationHours: getSetupExpiryDurationHours(entrySelection.tf),
         productId: product.id,
         timeframe: entrySelection.tf,
         source: 'DualStrategyEngine',
@@ -1168,7 +1189,7 @@ export class FutureSetupEngine {
         contractValue: params.contractValue,
         tickSize: params.tickSize,
         fundingRateAtSignal: params.fundingPct,
-        invalidationCondition: `Expires after 3 closed ${entrySelection.tf} candles, TP/SL touched, drift > 1xATR, or ADX > ${params.adxMeanRevMax}`,
+        invalidationCondition: `Waits ${getSetupExpiryDurationHours(entrySelection.tf)}h (${entrySelection.tf.toUpperCase()}) for entry price trigger; if unfilled after ${getSetupExpiryDurationHours(entrySelection.tf)}h, expires & re-scans fresh market data.`,
       };
 
       return {
@@ -1305,83 +1326,40 @@ export class FutureSetupEngine {
   }
 
   /**
-   * Setup Expiry Rules:
-   * - Strategy A expires after 2 closed entry candles
-   * - Strategy B expires after 3 closed entry candles
-   * - Expires if SL or TP touched before fill
-   * - Expires if live price drifted > 1.0 * ATR(14) away from entry
-   * - Expires if ADX regime flips out of bounds
+   * Fixed Timeframe Wait & Expiry Rules:
+   * - 15m -> waits 2 hours
+   * - 30m -> waits 4 hours
+   * - 1h  -> waits 12 hours
+   * - 4h  -> waits 36 hours
+   * - 1d  -> waits 72 hours
+   * Setups remain active during their entire timeframe window without premature disappearance.
+   * Only expires once the timeframe wait window ends without trigger/order placement.
    */
   public checkSetupExpiration(
     setup: FutureSetup,
-    livePrice: number,
-    closedEntryCandles: Candle[],
-    config?: Partial<ExchangeConfig>,
+    _livePrice: number,
+    _closedEntryCandles: Candle[],
+    _config?: Partial<ExchangeConfig>,
     nowMs = Date.now()
   ): SetupExpiryResult {
     const intervalMs = setup.candleIntervalMs || timeframeToIntervalMs(setup.timeframe || '1h');
-    // signalCandleTime is the OPEN time of the closed signal candle; the setup is born when that candle closes (+ intervalMs)
-    const signalCloseMs = setup.signalCandleTime
-      ? setup.signalCandleTime + intervalMs
-      : new Date(setup.createdAt).getTime();
-    const candlesElapsed = Math.max(0, Math.floor((nowMs - signalCloseMs) / intervalMs));
+    const createdMs = setup.createdAt ? new Date(setup.createdAt).getTime() : nowMs;
+    const candlesElapsed = Math.max(0, Math.floor((nowMs - createdMs) / intervalMs));
 
-    const maxCandles = setup.strategyType === 'MEAN_REV_B' ? 3 : 2;
-    if (candlesElapsed >= maxCandles && !setup.hasOrderPlaced) {
+    if (setup.hasOrderPlaced || setup.status === 'TRADE OPEN' || setup.status === 'TRIGGERED') {
+      return { expired: false, candlesElapsed };
+    }
+
+    const durationHours = setup.expiryDurationHours || getSetupExpiryDurationHours(setup.timeframe || '1h');
+    const durationMs = durationHours * 60 * 60 * 1000;
+    const expiresAtMs = setup.expiresAt ? new Date(setup.expiresAt).getTime() : createdMs + durationMs;
+
+    if (Number.isFinite(expiresAtMs) && nowMs >= expiresAtMs) {
       return {
         expired: true,
-        reason: `EXPIRED: ${setup.strategyType === 'MEAN_REV_B' ? 'Strategy B' : 'Strategy A'} setup unfilled for ${candlesElapsed}/${maxCandles} candles.`,
+        reason: `EXPIRED: ${(setup.timeframe || '1h').toUpperCase()} setup did not trigger within ${durationHours}h window; queued for fresh coin re-scan.`,
         candlesElapsed,
       };
-    }
-
-    const atr = setup.atrAtSignal && setup.atrAtSignal > 0 ? setup.atrAtSignal : setup.entryPrice * 0.01;
-    if (livePrice > 0 && Math.abs(livePrice - setup.entryPrice) > atr) {
-      return {
-        expired: true,
-        reason: `EXPIRED: Price drifted > 1.0xATR ($${Math.abs(livePrice - setup.entryPrice).toFixed(4)} > $${atr.toFixed(4)}).`,
-        candlesElapsed,
-      };
-    }
-
-    const isLong = setup.direction === 'BUY/LONG';
-    if (livePrice > 0) {
-      if ((isLong && livePrice <= setup.sl) || (!isLong && livePrice >= setup.sl)) {
-        return {
-          expired: true,
-          reason: `EXPIRED: Stop Loss ($${setup.sl}) touched prior to entry fill.`,
-          candlesElapsed,
-        };
-      }
-      if (setup.tp1 > 0 && ((isLong && livePrice >= setup.tp1) || (!isLong && livePrice <= setup.tp1))) {
-        return {
-          expired: true,
-          reason: `EXPIRED: Target ($${setup.tp1}) touched prior to entry fill.`,
-          candlesElapsed,
-        };
-      }
-    }
-
-    if (closedEntryCandles.length >= 30) {
-      const adxSeries = calculateADXSeries(closedEntryCandles, 14).adx;
-      const latestAdx = adxSeries[adxSeries.length - 1];
-      const adxTrendMin = config?.adxTrendMin ?? 25;
-      const adxMeanRevMax = config?.adxMeanRevMax ?? 20;
-
-      if (setup.strategyType === 'TREND_A' && latestAdx < adxTrendMin) {
-        return {
-          expired: true,
-          reason: `EXPIRED: ADX regime flipped below ${adxTrendMin} (${latestAdx.toFixed(1)}).`,
-          candlesElapsed,
-        };
-      }
-      if (setup.strategyType === 'MEAN_REV_B' && latestAdx > adxMeanRevMax) {
-        return {
-          expired: true,
-          reason: `EXPIRED: ADX regime flipped above ${adxMeanRevMax} (${latestAdx.toFixed(1)}).`,
-          candlesElapsed,
-        };
-      }
     }
 
     return { expired: false, candlesElapsed };

@@ -355,6 +355,8 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
         tpProgressEnabled,
         tpProgressTriggerPercent: Number(tpProgressTriggerPercent),
         scanningTimeframe,
+        botScanningTimeframes,
+        exchangeScanningTimeframes,
         alertOnTpHit,
         alertOnSlHit,
         alertOnTriggerWarnings,
@@ -801,7 +803,11 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
                   <span className="text-[11px] text-zinc-400 font-mono">Target:</span>
                   <select
                     value={tpProgressTriggerPercent}
-                    onChange={(e) => setTpProgressTriggerPercent(Number(e.target.value))}
+                    onChange={async (e) => {
+                      const val = Number(e.target.value);
+                      setTpProgressTriggerPercent(val);
+                      await onSaveConfig({ tpProgressTriggerPercent: val });
+                    }}
                     disabled={!tpProgressEnabled}
                     className="bg-zinc-900 border border-zinc-700 text-zinc-200 text-xs rounded px-1.5 py-0.5 font-mono"
                   >
@@ -1087,7 +1093,11 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
           {/* Master Toggle */}
           <button
             type="button"
-            onClick={() => setPcdEnabled(!pcdEnabled)}
+            onClick={async () => {
+              const next = !pcdEnabled;
+              setPcdEnabled(next);
+              await onSaveConfig({ pcdEnabled: next });
+            }}
             className={`px-3.5 py-1.5 rounded-xl font-bold flex items-center gap-2 transition border ${
               pcdEnabled
                 ? 'bg-emerald-500 text-black border-emerald-400 shadow-md shadow-emerald-500/20'
@@ -1113,7 +1123,11 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
               <span className="font-bold text-zinc-200">1. Market Breadth Filter (मार्केट ट्रेंड फ़िल्टर)</span>
               <button
                 type="button"
-                onClick={() => setPcdBreadthFilterEnabled(!pcdBreadthFilterEnabled)}
+                onClick={async () => {
+                  const next = !pcdBreadthFilterEnabled;
+                  setPcdBreadthFilterEnabled(next);
+                  await onSaveConfig({ pcdBreadthFilterEnabled: next });
+                }}
                 className={`w-11 h-6 rounded-full transition-colors relative ${
                   pcdBreadthFilterEnabled ? 'bg-emerald-500' : 'bg-zinc-700'
                 }`}
@@ -1134,7 +1148,11 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
               <span className="font-bold text-zinc-200">2. Neutral Chop Protection (साइडवेज़ चॉप प्रोटेक्शन)</span>
               <button
                 type="button"
-                onClick={() => setPcdChopProtectionEnabled(!pcdChopProtectionEnabled)}
+                onClick={async () => {
+                  const next = !pcdChopProtectionEnabled;
+                  setPcdChopProtectionEnabled(next);
+                  await onSaveConfig({ pcdChopProtectionEnabled: next });
+                }}
                 className={`w-11 h-6 rounded-full transition-colors relative ${
                   pcdChopProtectionEnabled ? 'bg-emerald-500' : 'bg-zinc-700'
                 }`}
@@ -1155,7 +1173,11 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
               <span className="font-bold text-zinc-200">3. Relative Strength Exemption (स्ट्रॉन्ग कॉइन छूट)</span>
               <button
                 type="button"
-                onClick={() => setPcdAllowOutliersInOppositeMarket(!pcdAllowOutliersInOppositeMarket)}
+                onClick={async () => {
+                  const next = !pcdAllowOutliersInOppositeMarket;
+                  setPcdAllowOutliersInOppositeMarket(next);
+                  await onSaveConfig({ pcdAllowOutliersInOppositeMarket: next });
+                }}
                 className={`w-11 h-6 rounded-full transition-colors relative ${
                   pcdAllowOutliersInOppositeMarket ? 'bg-emerald-500' : 'bg-zinc-700'
                 }`}
@@ -1265,9 +1287,9 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 font-mono text-xs">
           <div className="col-span-1 sm:col-span-2 md:col-span-3 p-3.5 bg-emerald-950/20 border border-emerald-800/40 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <span className="text-emerald-400 font-bold block mb-1">EQUITY-RISK SIZING + PAPER MODE + DUAL-STRATEGY REGIME CONTROLS</span>
+              <span className="text-emerald-400 font-bold block mb-1">UNIFORM LOT SIZE + PAPER MODE + ENTRY-ONLY EXCHANGE EXECUTION</span>
               <p className="text-zinc-300 text-[11px] leading-relaxed">
-                Position size = <strong>(Equity &times; Risk%) / |Entry - Stop|</strong>, Delta <code className="text-emerald-300">contract_value</code> &amp; lot rounding ke sath, aur max <strong>{maxLeverageCap}x</strong> leverage cap enforced.
+                Har coin par wahi exact <strong className="text-emerald-300">Lot Size ({lotSize} lots)</strong> order place hota hai (agar Lot Size 0 ho tabhi equity-risk formula use hota hai). Exchange orders bina TP/SL ke place hote hain aur exits <strong className="text-amber-300">Auto Close Order on Exchange</strong> manage karta hai.
               </p>
             </div>
             <button
@@ -1300,17 +1322,17 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
           </div>
 
           <div>
-            <label className="block text-emerald-400 font-bold mb-1">LOT SIZE (CONTRACTS / QTY)</label>
+            <label className="block text-emerald-400 font-bold mb-1">LOT SIZE (CONTRACTS / QTY — ALL COINS)</label>
             <input
               type="number"
-              step="0.01"
-              min="0.01"
+              step="1"
+              min="0"
               value={lotSize}
-              onChange={(e) => setLotSize(Number(e.target.value))}
-              placeholder="e.g. 1, 5, 10"
+              onChange={(e) => setLotSize(Math.max(0, Number(e.target.value)))}
+              placeholder="e.g. 1, 5, 10 (0 = Auto risk)"
               className="w-full bg-[#0a0e16] border border-emerald-500/60 rounded-lg px-3 py-2 text-zinc-100 font-bold focus:outline-none focus:border-emerald-400"
             />
-            <span className="text-[10px] text-zinc-500">Exact quantity per trade submitted to Delta</span>
+            <span className="text-[10px] text-zinc-500">Uniform lot size placed on Delta for every coin (set 0 for auto risk sizing)</span>
           </div>
 
           <div>
@@ -1574,7 +1596,10 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setLeverageMode('MANUAL')}
+                onClick={async () => {
+                  setLeverageMode('MANUAL');
+                  await onSaveConfig({ leverageMode: 'MANUAL', manualLeverage: Number(manualLeverage) });
+                }}
                 className={`px-3 py-1 rounded text-xs font-mono border ${
                   leverageMode === 'MANUAL'
                     ? 'bg-emerald-950/60 border-emerald-500 text-emerald-300 font-bold'
@@ -1585,7 +1610,10 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setLeverageMode('AUTOMATIC')}
+                onClick={async () => {
+                  setLeverageMode('AUTOMATIC');
+                  await onSaveConfig({ leverageMode: 'AUTOMATIC' });
+                }}
                 className={`px-3 py-1 rounded text-xs font-mono border ${
                   leverageMode === 'AUTOMATIC'
                     ? 'bg-emerald-950/60 border-emerald-500 text-emerald-300 font-bold'
@@ -1610,9 +1638,10 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
                   <button
                     key={preset}
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       setManualLeverage(preset);
                       setLeverageMode('MANUAL');
+                      await onSaveConfig({ leverageMode: 'MANUAL', manualLeverage: preset });
                     }}
                     className={`px-2.5 py-1 text-xs font-mono rounded border transition ${
                       manualLeverage === preset
@@ -1652,7 +1681,7 @@ export const ExchangeSettings: React.FC<ExchangeSettingsProps> = ({
               className="w-full accent-emerald-500 cursor-pointer"
             />
             <p className="text-[11px] text-zinc-400 font-mono">
-              &bull; <strong>Order Execution Guarantee:</strong> Bot Delta Exchange par order place karte samay <strong className="text-emerald-400">{manualLeverage}x leverage</strong> set karega, aur order ke sath <strong className="text-emerald-400">Stop-Loss (SL) aur Take-Profit (TP)</strong> dono exchange par live register karega.
+              &bull; <strong>Order Execution Guarantee:</strong> Bot Delta Exchange par order place karte samay <strong className="text-emerald-400">{manualLeverage}x leverage</strong> aur exact <strong className="text-emerald-400">{lotSize} lot(s)</strong> set karega. Exchange par sirph <strong className="text-sky-300">entry order (bina TP/SL ke)</strong> place hoga — exits Live Orders ke <strong className="text-amber-300">Auto Close Order on Exchange</strong> se sync hokar execute honge.
             </p>
           </div>
         </div>

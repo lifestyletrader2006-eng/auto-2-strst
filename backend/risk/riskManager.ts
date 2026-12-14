@@ -189,36 +189,47 @@ export class RiskManager {
     const contractValue = this.resolveContractValue(setup.coin, product);
     const positionSizeBase = targetRiskUsd / stopDistance;
 
-    // Delta contract size is integer lots (step 1 contract, min_size 1 unless product specifies)
+    // Delta contract size is integer lots (step 1 contract, min_size 1)
     const lotStep = 1;
     const minOrderSize = 1;
-    let contracts = Math.floor(positionSizeBase / contractValue / lotStep) * lotStep;
+    const configuredLotSize = Number(config.lotSize);
+    let contracts: number;
 
-    if (contracts < minOrderSize) {
-      // Check if 1 minimum contract exceeds 2x intended risk or fits safely
-      const minContractRiskUsd = minOrderSize * contractValue * stopDistance;
-      if (minContractRiskUsd <= targetRiskUsd * 1.5 || isManual) {
-        contracts = minOrderSize;
-      } else {
-        return {
-          allowed: false,
-          blockReason: `Calculated position size (${(positionSizeBase / contractValue).toFixed(2)} contracts) is below min_size=${minOrderSize} and 1 contract risks $${minContractRiskUsd.toFixed(2)} (> 1.5x $${targetRiskUsd.toFixed(2)} budget).`,
-          calculatedLeverage: 1,
-          calculatedQuantity: 0,
-          calculatedBaseQty: 0,
-          calculatedCapitalRequired: 0,
-          calculatedRiskUsd: minContractRiskUsd,
-          effectiveRiskReward: setup.riskReward,
-          contractValue,
-          tickSize,
-        };
+    if (Number.isFinite(configuredLotSize) && configuredLotSize > 0) {
+      // Strictly honor the user's Exchange Settings Lot Size across EVERY coin
+      contracts = Math.max(minOrderSize, Math.round(configuredLotSize));
+    } else {
+      contracts = Math.floor(positionSizeBase / contractValue / lotStep) * lotStep;
+      if (contracts < minOrderSize) {
+        const minContractRiskUsd = minOrderSize * contractValue * stopDistance;
+        if (minContractRiskUsd <= targetRiskUsd * 1.5 || isManual) {
+          contracts = minOrderSize;
+        } else {
+          return {
+            allowed: false,
+            blockReason: `Calculated position size (${(positionSizeBase / contractValue).toFixed(2)} contracts) is below min_size=${minOrderSize} and 1 contract risks $${minContractRiskUsd.toFixed(2)} (> 1.5x $${targetRiskUsd.toFixed(2)} budget).`,
+            calculatedLeverage: 1,
+            calculatedQuantity: 0,
+            calculatedBaseQty: 0,
+            calculatedCapitalRequired: 0,
+            calculatedRiskUsd: minContractRiskUsd,
+            effectiveRiskReward: setup.riskReward,
+            contractValue,
+            tickSize,
+          };
+        }
       }
     }
 
-    // 7. Leverage Cap (default max 3x) & Margin Verification
+    // 7. Leverage Resolution:
+    // - MANUAL mode uses user's exact manualLeverage (bounded only by exchange instrument limit)
+    // - AUTOMATIC mode respects maxLeverageCap (default 3x)
     const maxLevCap = Math.max(1, config.maxLeverageCap ?? 3);
     const requestedLev = config.manualLeverage && config.manualLeverage > 0 ? config.manualLeverage : maxLevCap;
-    const finalLeverage = Math.max(1, Math.min(requestedLev, maxLevCap, maxInstrumentLeverage));
+    const finalLeverage =
+      config.leverageMode === 'MANUAL'
+        ? Math.max(1, Math.min(requestedLev, maxInstrumentLeverage))
+        : Math.max(1, Math.min(requestedLev, maxLevCap, maxInstrumentLeverage));
 
     let notionalUsd = contracts * contractValue * entryPrice;
     let requiredMargin = notionalUsd / finalLeverage;
@@ -226,8 +237,21 @@ export class RiskManager {
     const openMarginUsed = openTrades.reduce((sum, t) => sum + (t.capitalUsed || t.margin || 0), 0);
     const freeMargin = Math.max(0, baseEquity - openMarginUsed);
 
-    // Clamp contracts down to fit available free margin if needed
     if (requiredMargin > freeMargin && !isManual) {
+      if (Number.isFinite(configuredLotSize) && configuredLotSize > 0) {
+        return {
+          allowed: false,
+          blockReason: `INSUFFICIENT MARGIN for configured lotSize=${contracts}: Required $${requiredMargin.toFixed(2)} at ${finalLeverage}x leverage, free margin $${freeMargin.toFixed(2)}.`,
+          calculatedLeverage: finalLeverage,
+          calculatedQuantity: 0,
+          calculatedBaseQty: 0,
+          calculatedCapitalRequired: requiredMargin,
+          calculatedRiskUsd: contracts * contractValue * stopDistance,
+          effectiveRiskReward: setup.riskReward,
+          contractValue,
+          tickSize,
+        };
+      }
       const maxAffordableContracts = Math.floor((freeMargin * finalLeverage) / (contractValue * entryPrice));
       if (maxAffordableContracts < minOrderSize) {
         return {

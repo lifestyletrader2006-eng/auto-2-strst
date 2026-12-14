@@ -322,14 +322,16 @@ test('4. Auto Timeframe Fallback (4H -> 1H)', () => {
   assert.equal(setup.fallbackFromTimeframe, '4h');
 });
 
-test('5. Risk Manager: Equity Risk Sizing, Contract Conversion, 3x Leverage Cap & Portfolio Limits', () => {
+test('5. Risk Manager: Uniform Lot Size, Equity Risk Fallback, Leverage Modes & Portfolio Limits', () => {
   const risk = new RiskManager();
-  const cfg = makeBaseConfig({
+  const cfgFallback = makeBaseConfig({
     tradingCapital: 10000,
+    lotSize: 0, // 0 triggers equity risk sizing fallback
     strategyARiskPercent: 1.0, // $100 risk
     strategyBRiskPercent: 0.5, // $50 risk
+    leverageMode: 'AUTOMATIC',
     maxLeverageCap: 3,
-    manualLeverage: 10, // should be capped to 3x
+    manualLeverage: 10, // capped to 3x in AUTOMATIC mode
     maxOpenTrades: 5,
     maxPortfolioRiskPercent: 5.0,
     maxDailyLossPercent: 3.0, // $300
@@ -347,14 +349,26 @@ test('5. Risk Manager: Equity Risk Sizing, Contract Conversion, 3x Leverage Cap 
     tickSize: '0.5',
   };
 
-  const res = risk.validateTrade(setupA, cfg, [], 0, 10000, 100, btcProduct, false);
-  assert.equal(res.allowed, true);
-  assert.equal(res.calculatedLeverage, 3, 'Leverage must be capped at maxLeverageCap = 3x');
-  assert.equal(res.calculatedQuantity, 200, '0.2 BTC / 0.001 contract_value = 200 contracts');
-  assert.equal(res.calculatedRiskUsd, 100, '200 * 0.001 * $500 = $100 exact risk');
+  const resFallback = risk.validateTrade(setupA, cfgFallback, [], 0, 10000, 100, btcProduct, false);
+  assert.equal(resFallback.allowed, true);
+  assert.equal(resFallback.calculatedLeverage, 3, 'AUTOMATIC leverage must be capped at maxLeverageCap = 3x');
+  assert.equal(resFallback.calculatedQuantity, 200, 'When lotSize=0, 0.2 BTC / 0.001 contract_value = 200 contracts');
+  assert.equal(resFallback.calculatedRiskUsd, 100, '200 * 0.001 * $500 = $100 exact risk');
+
+  // Configured lotSize > 0 must be enforced uniformly regardless of equity/stop distance
+  const cfgFixedLot = makeBaseConfig({
+    ...cfgFallback,
+    lotSize: 5,
+    leverageMode: 'MANUAL',
+    manualLeverage: 10,
+  });
+  const resFixedLot = risk.validateTrade(setupA, cfgFixedLot, [], 0, 10000, 100, btcProduct, false);
+  assert.equal(resFixedLot.allowed, true);
+  assert.equal(resFixedLot.calculatedQuantity, 5, 'Configured lotSize=5 must apply directly');
+  assert.equal(resFixedLot.calculatedLeverage, 10, 'MANUAL leverage must apply exact manualLeverage=10x');
 
   // 3% daily loss circuit breaker ($300 on $10,000)
-  const blockedDaily = risk.validateTrade(setupA, cfg, [], 305, 10000, 100, btcProduct, false);
+  const blockedDaily = risk.validateTrade(setupA, cfgFallback, [], 305, 10000, 100, btcProduct, false);
   assert.equal(blockedDaily.allowed, false);
   assert.ok(blockedDaily.blockReason?.includes('MAX DAILY LOSS'));
 
@@ -363,7 +377,7 @@ test('5. Risk Manager: Equity Risk Sizing, Contract Conversion, 3x Leverage Cap 
     { coin: 'ETHUSD', status: 'OPEN', riskUsd: 250, capitalUsed: 1000 },
     { coin: 'SOLUSD', status: 'OPEN', riskUsd: 220, capitalUsed: 1000 },
   ];
-  const blockedPortfolio = risk.validateTrade(setupA, cfg, existingRiskTrades, 0, 10000, 100, btcProduct, false);
+  const blockedPortfolio = risk.validateTrade(setupA, cfgFallback, existingRiskTrades, 0, 10000, 100, btcProduct, false);
   assert.equal(blockedPortfolio.allowed, false);
   assert.ok(blockedPortfolio.blockReason?.includes('MAX PORTFOLIO RISK'));
 });
@@ -397,8 +411,13 @@ test('6. Double Verify, Setup Expiration & Closed-Candle Trailing / TimeStop Exi
   const failVerify = engine.verifyPendingSetup(setup, 151.0, steadyUp, makeBaseConfig());
   assert.equal(failVerify.passed, false);
 
-  // Setup expiry after 2 candles for Strategy A
-  const expRes = engine.checkSetupExpiration(setup, 150.2, steadyUp, makeBaseConfig(), endNow);
+  // Setup must NOT expire prematurely at 3h for 1h timeframe (fixed wait = 12h)
+  const midWaitRes = engine.checkSetupExpiration(setup, 150.2, steadyUp, makeBaseConfig(), endNow);
+  assert.equal(midWaitRes.expired, false, '1h setup must wait full 12h window before expiring');
+
+  // Setup MUST expire once fixed 12h wait window elapses
+  const after12h = new Date(setup.createdAt).getTime() + 12 * 60 * 60 * 1000 + 1000;
+  const expRes = engine.checkSetupExpiration(setup, 150.2, steadyUp, makeBaseConfig(), after12h);
   assert.equal(expRes.expired, true);
   assert.ok(expRes.reason?.includes('EXPIRED'));
 
@@ -1062,5 +1081,254 @@ test('17. NewsResearchEngine.researchSetup() Runs Cleanly & Appends Telemetry Wi
   assert.ok(enriched.sourceLinks!.every((l) => l.url.startsWith('https://')));
   assert.ok(enriched.supportingReasons!.some((r) => r.startsWith('Live Check (SOLUSD):')));
 });
+
+test('18. Fixed Timeframe Wait Windows (15m=2h, 30m=4h, 1h=12h, 4h=36h), Instant Trigger & Fresh Re-Scan', async () => {
+  const { SETUP_EXPIRY_HOURS, getSetupExpiryDurationHours } = await import('../backend/strategies/futureSetupEngine.js');
+  assert.equal(SETUP_EXPIRY_HOURS['15m'], 2);
+  assert.equal(SETUP_EXPIRY_HOURS['30m'], 4);
+  assert.equal(SETUP_EXPIRY_HOURS['1h'], 12);
+  assert.equal(SETUP_EXPIRY_HOURS['4h'], 36);
+  assert.equal(getSetupExpiryDurationHours('15m'), 2);
+  assert.equal(getSetupExpiryDurationHours('4h'), 36);
+
+  const engine = new FutureSetupEngine();
+  const baseCreated = 1710000000000;
+  const cases: Array<{ tf: '15m' | '30m' | '1h' | '4h'; hours: number }> = [
+    { tf: '15m', hours: 2 },
+    { tf: '30m', hours: 4 },
+    { tf: '1h', hours: 12 },
+    { tf: '4h', hours: 36 },
+  ];
+
+  for (const c of cases) {
+    const s: any = {
+      id: `EXP_${c.tf}`,
+      coin: 'SOLUSD',
+      direction: 'BUY/LONG',
+      entryPrice: 100,
+      sl: 95,
+      tp1: 0,
+      timeframe: c.tf,
+      status: 'WATCHING',
+      createdAt: new Date(baseCreated).toISOString(),
+      expiresAt: new Date(baseCreated + c.hours * 3600000).toISOString(),
+    };
+    const justBefore = engine.checkSetupExpiration(s, 105, [], makeBaseConfig(), baseCreated + c.hours * 3600000 - 5000);
+    assert.equal(justBefore.expired, false, `${c.tf} setup must stay active right before ${c.hours}h window ends`);
+    const justAfter = engine.checkSetupExpiration(s, 105, [], makeBaseConfig(), baseCreated + c.hours * 3600000 + 1000);
+    assert.equal(justAfter.expired, true, `${c.tf} setup must expire strictly after ${c.hours}h window ends`);
+  }
+
+  // Verify instant trigger on price match (no PENDING_VERIFY stall) and fresh re-scan on expiry
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-instant-trigger-'));
+  const db = new BotDatabase(tmpDir);
+  db.updateConfig(makeBaseConfig({ isConnected: true, autoTradeEnabled: true, paperMode: true, lotSize: 2 }));
+  const worker = new SmartBotWorker(db);
+  (worker as any).products = [{ ...btcProduct, symbol: 'SOLUSD', tick_size: '0.01', contract_value: '0.1' }];
+
+  // 1) Instant trigger check: price drops to entryPrice -> opens trade immediately without PENDING_VERIFY
+  const watchSetup: any = {
+    id: 'STP_INSTANT_1',
+    coin: 'SOLUSD',
+    exchange: 'Delta',
+    instrumentType: 'Future',
+    direction: 'BUY/LONG',
+    currentPrice: 102,
+    triggerPrice: 100,
+    entryPrice: 100,
+    tp1: 110,
+    sl: 95,
+    atrAtSignal: 1.5,
+    distanceToTrigger: 2,
+    distanceToTriggerPercent: 2,
+    expectedMovePercent: 10,
+    riskPercent: 5,
+    rewardPercent: 10,
+    riskReward: 2,
+    score: 88,
+    historicalProbability: 0,
+    sampleSize: 300,
+    confidence: 88,
+    reason: 'Instant trigger test',
+    historicalEvidence: 'Closed candles',
+    indicatorConfirmations: { trend: 'UP', rsi: 55, macd: 'N/A', adx: 30, volumeProfile: '2x', volatility: 'ATR', pattern: 'Donchian', marketStructure: '15m' },
+    status: 'WATCHING',
+    createdAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 2 * 3600000).toISOString(),
+    expiryDurationHours: 2,
+    productId: 139,
+    timeframe: '15m',
+    strategyType: 'MEAN_REV_B',
+    contractValue: 0.1,
+    tickSize: '0.01',
+  };
+  db.saveSetup(watchSetup);
+  (worker as any).liveTickers.set('SOLUSD', makeTicker('SOLUSD', 99.9));
+  await worker.monitorActiveSetups();
+  const afterTrigger = db.getSetups().find((s) => s.id === 'STP_INSTANT_1');
+  assert.equal(afterTrigger?.status, 'TRADE OPEN', 'Setup must immediately trigger and open trade on price match');
+  assert.ok(db.getTrades().some((t) => t.setupId === 'STP_INSTANT_1' && t.status === 'OPEN'));
+
+  // 2) Expiry triggers rescanCoinFresh
+  const ethProduct: DeltaProduct = { ...btcProduct, id: 140, symbol: 'ETHUSD', tick_size: '0.1', contract_value: '0.01' };
+  (worker as any).products.push(ethProduct);
+  (worker as any).liveTickers.set('ETHUSD', makeTicker('ETHUSD', 3000));
+  const expiredWatch: any = {
+    ...watchSetup,
+    id: 'STP_EXP_RESCAN',
+    coin: 'ETHUSD',
+    timeframe: '15m',
+    status: 'WATCHING',
+    hasTriggeredOnce: false,
+    hasOrderPlaced: false,
+    triggeredAt: undefined,
+    verifiedAt: undefined,
+    completedAt: undefined,
+    pendingOrderId: undefined,
+    createdAt: new Date(Date.now() - 3 * 3600000).toISOString(),
+    expiresAt: new Date(Date.now() - 60000).toISOString(),
+  };
+  db.saveSetup(expiredWatch);
+
+  let rescannedCoins: string[] = [];
+  const origRescan = worker.rescanCoinFresh.bind(worker);
+  (worker as any).rescanCoinFresh = async (coin: string) => {
+    rescannedCoins.push(coin);
+    return origRescan(coin);
+  };
+  (worker as any).fetchClosedCandlesForTf = async () => [];
+  await worker.monitorActiveSetups();
+  assert.ok(rescannedCoins.includes('ETHUSD'), 'Expired setup must trigger fresh coin re-scan');
+  assert.equal(db.getSetups().find((s) => s.id === 'STP_EXP_RESCAN')?.status, 'EXPIRED');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('19. Entry-Only Exchange Orders (No TP/SL on Delta) + Auto Close Live ROE% Evaluation', async () => {
+  const om = new OrderManager();
+  let placeOrderCalls: any[] = [];
+  let bracketOrderCalls = 0;
+
+  const mockClient: any = {
+    hasCredentials: () => true,
+    changeLeverage: async () => ({ success: true }),
+    placeOrder: async (payload: any) => {
+      placeOrderCalls.push(payload);
+      return { order: { id: 'ORD_ENTRY_ONLY_1', average_fill_price: '60000', state: 'filled', unfilled_size: 0 } };
+    },
+    placeBracketOrder: async () => {
+      bracketOrderCalls++;
+      return { order: { id: 'BRACKET_SHOULD_NOT_RUN' } };
+    },
+  };
+
+  const liveConfig = makeBaseConfig({
+    isConnected: true,
+    isReadMode: false,
+    autoTradeEnabled: true,
+    paperMode: false,
+    lotSize: 3,
+  });
+
+  const exec = await om.executeLiveOrder(
+    {
+      id: 'STP_ENTRY_ONLY',
+      coin: 'BTCUSD',
+      instrumentType: 'Future',
+      productId: 139,
+      direction: 'BUY/LONG',
+      entryPrice: 60000,
+      tp1: 63000,
+      sl: 58500,
+      timeframe: '1h',
+      score: 85,
+      strategyType: 'MEAN_REV_B',
+      contractValue: 0.001,
+      tickSize: '0.5',
+    } as any,
+    mockClient,
+    liveConfig,
+    10,
+    3,
+    18,
+    () => {},
+    btcProduct
+  );
+
+  assert.equal(exec.success, true);
+  assert.ok(exec.trade);
+  assert.equal(placeOrderCalls.length, 1, 'Only one entry order must be submitted to Delta Exchange');
+  assert.equal(bracketOrderCalls, 0, 'Zero bracket/SL/TP orders must be placed on Delta Exchange');
+  assert.equal(placeOrderCalls[0].stop_order_type, undefined);
+  assert.equal(exec.trade.tp, 0, 'Exchange live trade tp must be 0 (managed by Auto Close)');
+  assert.equal(exec.trade.sl, 0, 'Exchange live trade sl must be 0 (managed by Auto Close)');
+  assert.equal(exec.trade.autoCloseManaged, true);
+  assert.equal(exec.trade.referenceTp, 63000);
+  assert.equal(exec.trade.referenceSl, 58500);
+
+  // OrderManager simulated lifecycle must leave EXCHANGE_LIVE / autoCloseManaged trade OPEN
+  const monRes = await om.monitorTradeLifecycle(exec.trade, 64000, mockClient, () => {}, { tpProgressEnabled: true });
+  assert.equal(monRes.trade.status, 'OPEN');
+  assert.equal(monRes.actionTaken, undefined);
+
+  // Worker evaluateAutoCloseForTrade triggers fast close when live ROE% hits configured profit/loss threshold
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-autoclose-test-'));
+  const db = new BotDatabase(tmpDir);
+  db.updateConfig(makeBaseConfig({
+    autoCloseOnExchangeEnabled: true,
+    autoCloseProfitPnlPercent: 120,
+    autoCloseLossPnlPercent: 40,
+    autoCloseLotMode: 'ALL',
+  }));
+  const worker = new SmartBotWorker(db);
+  const liveTrade: any = { ...exec.trade, tradeId: 'TRD_AC_1', executionType: 'BOT_VIRTUAL', status: 'OPEN', pnlPercent: 50 };
+  db.saveTrade(liveTrade);
+
+  assert.equal(await worker.evaluateAutoCloseForTrade(liveTrade, 50), false, '50% < 120% must not auto-close');
+  assert.equal(await worker.evaluateAutoCloseForTrade(liveTrade, 125), true, '125% >= 120% must auto-close');
+  assert.equal(db.getTrades().find((t) => t.tradeId === 'TRD_AC_1')?.status, 'CLOSED');
+
+  // Loss threshold check
+  const lossTrade: any = { ...exec.trade, tradeId: 'TRD_AC_LOSS', coin: 'ETHUSD', executionType: 'BOT_VIRTUAL', status: 'OPEN', pnlPercent: -45 };
+  db.saveTrade(lossTrade);
+  assert.equal(await worker.evaluateAutoCloseForTrade(lossTrade, -45), true, '-45% <= -40% must auto-close');
+  assert.equal(db.getTrades().find((t) => t.tradeId === 'TRD_AC_LOSS')?.status, 'CLOSED');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('20. Uniform Lot Size Across All Coins (BTC / ETH / SOL) & Manual Leverage Mode', () => {
+  const risk = new RiskManager();
+  const cfg = makeBaseConfig({
+    tradingCapital: 50000,
+    lotSize: 7,
+    leverageMode: 'MANUAL',
+    manualLeverage: 15,
+    maxLeverageCap: 3, // Ignored in MANUAL mode
+    maxPortfolioRiskPercent: 50,
+    maxDailyLoss: 10000,
+    maxDailyLossPercent: 50,
+  });
+
+  const ethProd: DeltaProduct = { ...btcProduct, id: 140, symbol: 'ETHUSD', contract_value: '0.01', tick_size: '0.1' };
+  const solProd: DeltaProduct = { ...btcProduct, id: 141, symbol: 'SOLUSD', contract_value: '1', tick_size: '0.01' };
+
+  const btcGate = risk.validateTrade({ id: 'S_BTC', coin: 'BTCUSD', entryPrice: 60000, sl: 59000, tp1: 0, riskReward: 0, strategyType: 'TREND_A' } as any, cfg, [], 0, 50000, 100, btcProduct, false);
+  const ethGate = risk.validateTrade({ id: 'S_ETH', coin: 'ETHUSD', entryPrice: 3000, sl: 2940, tp1: 0, riskReward: 0, strategyType: 'TREND_A' } as any, cfg, [], 0, 50000, 100, ethProd, false);
+  const solGate = risk.validateTrade({ id: 'S_SOL', coin: 'SOLUSD', entryPrice: 150, sl: 145, tp1: 0, riskReward: 0, strategyType: 'TREND_A' } as any, cfg, [], 0, 50000, 100, solProd, false);
+
+  for (const [sym, gate] of [['BTCUSD', btcGate], ['ETHUSD', ethGate], ['SOLUSD', solGate]] as const) {
+    assert.equal(gate.allowed, true, `${sym} must pass validation`);
+    assert.equal(gate.calculatedQuantity, 7, `${sym} must use exact configured lotSize=7`);
+    assert.equal(gate.calculatedLeverage, 15, `${sym} must use exact MANUAL leverage=15x`);
+  }
+});
+
 
 

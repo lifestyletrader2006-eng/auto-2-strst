@@ -66,6 +66,8 @@ export class SmartBotWorker {
 
   // Closed coins cooldown quarantine (prevents immediate re-opening or auto-import race conditions)
   private coinCloseCooldowns: Map<string, { closedAt: number; reason: string }> = new Map();
+  private closingTradesInFlight: Set<string> = new Set();
+  private lastExchangeSyncAt = '';
 
   constructor(db: BotDatabase) {
     this.db = db;
@@ -202,8 +204,21 @@ export class SmartBotWorker {
 
     this.lastAuthCheckTime = 0;
     this.lastAuthError = '';
+    // Apply updated scanning, risk, leverage, lotSize, and PCD rules immediately on the next cycle
+    this.lastSetupScanTime = 0;
     if (updated.isConnected && this.client.hasCredentials()) {
       this.connectionState = 'CONNECTED';
+      if (this.liveTickers.size > 0) {
+        const futuresProducts = this.getOperationalFuturesProducts();
+        const futuresOnlyTickers = PriceChangeDistributionEngine.filterFuturesTickers(
+          Array.from(this.liveTickers.values()),
+          futuresProducts
+        );
+        this.pcdEngine.computeDistribution(futuresOnlyTickers, futuresProducts);
+      }
+      if (updated.autoCloseOnExchangeEnabled) {
+        void this.syncPositionsFast().catch(() => {});
+      }
     } else {
       this.connectionState = 'DISCONNECTED';
     }
@@ -212,6 +227,9 @@ export class SmartBotWorker {
       paperMode: updated.paperMode ?? true,
       isReadMode: updated.isReadMode,
       autoTradeEnabled: updated.autoTradeEnabled,
+      lotSize: updated.lotSize,
+      leverageMode: updated.leverageMode,
+      manualLeverage: updated.manualLeverage,
       adxTrendMin: updated.adxTrendMin ?? 25,
       adxMeanRevMax: updated.adxMeanRevMax ?? 20,
       strategyARiskPercent: updated.strategyARiskPercent ?? 1.0,
@@ -220,7 +238,7 @@ export class SmartBotWorker {
       maxDailyLossPercent: updated.maxDailyLossPercent ?? 3.0,
       maxLeverageCap: updated.maxLeverageCap ?? 3,
       maxOpenTrades: updated.maxOpenTrades ?? 5,
-      doubleVerifyDelaySec: updated.doubleVerifyDelaySec ?? 45,
+      autoCloseOnExchangeEnabled: updated.autoCloseOnExchangeEnabled ?? false,
       sideChangeEnabled: updated.sideChangeEnabled ?? false,
     }));
   }
@@ -684,6 +702,7 @@ export class SmartBotWorker {
       activeEnvironment: config.environment,
       isReadMode: config.isReadMode,
       autoTradeEnabled: config.autoTradeEnabled,
+      lastExchangeSyncAt: this.lastExchangeSyncAt || undefined,
     };
   }
 
@@ -1089,8 +1108,9 @@ export class SmartBotWorker {
 
   /**
    * LIVE MONITORING ENGINE:
-   * - Evaluates Expiry rules (2 candles A, 3 candles B, SL/TP touch before fill, >1xATR drift, regime flip)
-   * - Handles Double Verify pipeline: WATCHING -> PENDING_VERIFY (30-60s wait) -> 2nd check -> TRIGGERED -> Limit Order
+   * - Waits the exact timeframe duration (15m=2h, 30m=4h, 1h=12h, 4h=36h, 1d=72h) without premature removal
+   * - When wait window expires without trigger: marks EXPIRED, invalidates cached data, and immediately scans coin fresh
+   * - When live market price matches/crosses entryPrice: triggers IMMEDIATELY and places order right away
    */
   public async monitorActiveSetups(): Promise<void> {
     const config = this.db.getConfig();
@@ -1105,7 +1125,6 @@ export class SmartBotWorker {
     activeSetups.sort((a, b) => (tfRank[b.timeframe || '1h'] || 1) - (tfRank[a.timeframe || '1h'] || 1));
 
     const isDataStale = this.lastDataTime > 0 && Date.now() - this.lastDataTime > 20000;
-    const verifyDelayMs = Math.max(30000, Math.min(60000, ((config.doubleVerifyDelaySec ?? 45) || 45) * 1000));
 
     for (const setup of activeSetups) {
       const coinOpenTrades = this.db.getTrades().filter((t) => t.coin === setup.coin && t.status === 'OPEN');
@@ -1156,7 +1175,7 @@ export class SmartBotWorker {
       const entryTf = (['1d', '4h', '1h', '30m', '15m'].includes(setup.timeframe) ? setup.timeframe : '1h') as '1d' | '4h' | '1h' | '30m' | '15m';
       const cachedClosed = this.candleCache.get(`${setup.coin}_${entryTf}`)?.candles || [];
 
-      // Check setup expiry conditions before trigger or verification
+      // Check fixed timeframe wait expiry (15m=2h, 30m=4h, 1h=12h, 4h=36h, 1d=72h)
       const expCheck = this.setupEngine.checkSetupExpiration(setup, livePrice, cachedClosed, config);
       setup.candlesElapsed = expCheck.candlesElapsed;
       if (expCheck.expired && !setup.hasTriggeredOnce) {
@@ -1169,40 +1188,23 @@ export class SmartBotWorker {
         }
         this.db.saveSetup(setup);
         this.db.logCommand(`SETUP_EXPIRED_${setup.coin}`, `${setup.coin} (${entryTf}): ${expCheck.reason}`, 'SUCCESS');
+        // Invalidate stale candles and immediately scan this coin from scratch with fresh market data
+        this.invalidateCandleCache(setup.coin);
+        await this.rescanCoinFresh(setup.coin).catch(() => null);
         continue;
       }
 
-      // Handle PENDING_VERIFY second verification pass after 30-60s delay
+      // Immediately process any setup previously in PENDING_VERIFY without holding/stalling
       if (setup.status === 'PENDING_VERIFY') {
-        const scheduledMs = setup.verifyScheduledAt ? new Date(setup.verifyScheduledAt).getTime() : 0;
-        if (Date.now() >= scheduledMs) {
-          if (isDataStale) continue;
-          const freshClosed = await this.fetchClosedCandlesForTf(setup.coin, entryTf, true);
-          const verifyRes = this.setupEngine.verifyPendingSetup(
-            setup,
-            livePrice,
-            freshClosed.length > 0 ? freshClosed : cachedClosed,
-            config
-          );
-          if (!verifyRes.passed) {
-            setup.status = 'EXPIRED';
-            setup.expiredReason = verifyRes.reason;
-            setup.completedAt = new Date().toISOString();
-            setup.reason = verifyRes.reason;
-            this.db.saveSetup(setup);
-            this.db.logCommand(`DOUBLE_VERIFY_REJECTED_${setup.coin}`, verifyRes.reason, 'ERROR');
-            continue;
-          }
-          setup.verifiedAt = new Date().toISOString();
-          setup.hasTriggeredOnce = true;
-          setup.triggeredAt = setup.verifiedAt;
-          setup.status = 'TRIGGERED';
-          setup.reason = `${verifyRes.reason} | Verified & executing Limit Order`;
-          this.db.saveSetup(setup);
-          await this.executeSetupTrade(setup, false);
-        } else {
-          this.db.saveSetup(setup);
-        }
+        if (isDataStale) continue;
+        const nowIso = new Date().toISOString();
+        setup.verifiedAt = nowIso;
+        setup.hasTriggeredOnce = true;
+        setup.triggeredAt = nowIso;
+        setup.status = 'TRIGGERED';
+        setup.reason = `Entry Trigger Matched at $${livePrice} — Placing order immediately`;
+        this.db.saveSetup(setup);
+        await this.executeSetupTrade(setup, false);
         continue;
       }
 
@@ -1217,23 +1219,28 @@ export class SmartBotWorker {
       }
 
       const atrVal = setup.atrAtSignal && setup.atrAtSignal > 0 ? setup.atrAtSignal : lockedPrice * 0.01;
+      const catchCap = Math.min(lockedPrice * 0.02, Math.max(0.5 * atrVal, lockedPrice * 0.005));
       const isMeanRev = setup.strategyType === 'MEAN_REV_B';
       const isTriggerMet = isMeanRev
         ? isLong
-          ? livePrice <= lockedPrice * 1.0015 && (lockedPrice - livePrice) <= 0.5 * atrVal
-          : livePrice >= lockedPrice * 0.9985 && (livePrice - lockedPrice) <= 0.5 * atrVal
+          ? livePrice <= lockedPrice * 1.002 && (lockedPrice - livePrice) <= catchCap
+          : livePrice >= lockedPrice * 0.998 && (livePrice - lockedPrice) <= catchCap
         : isLong
-        ? livePrice >= lockedPrice * 0.9985 && (livePrice - lockedPrice) <= 0.5 * atrVal
-        : livePrice <= lockedPrice * 1.0015 && (lockedPrice - livePrice) <= 0.5 * atrVal;
+        ? livePrice >= lockedPrice * 0.998 && (livePrice - lockedPrice) <= catchCap
+        : livePrice <= lockedPrice * 1.002 && (lockedPrice - livePrice) <= catchCap;
 
       if (isTriggerMet) {
         if (isDataStale) continue;
-        // Double Scan / Double Verify: Hold in PENDING_VERIFY for 30-60s before order execution
-        setup.status = 'PENDING_VERIFY';
-        setup.verifyScheduledAt = new Date(Date.now() + verifyDelayMs).toISOString();
-        setup.reason = `1st Trigger Hit at $${livePrice}. Double Verify scheduled in ${Math.round(verifyDelayMs / 1000)}s.`;
+        // Instant Trigger & Order Execution as soon as market price matches/reaches entryPrice
+        const nowIso = new Date().toISOString();
+        setup.status = 'TRIGGERED';
+        setup.hasTriggeredOnce = true;
+        setup.triggeredAt = nowIso;
+        setup.verifiedAt = nowIso;
+        setup.reason = `Entry Trigger Matched at $${livePrice} (Entry $${lockedPrice}) — Placing order immediately`;
         this.db.saveSetup(setup);
-        console.log(`[SmartBotWorker] ${setup.coin} entered PENDING_VERIFY (${Math.round(verifyDelayMs / 1000)}s 2nd check).`);
+        console.log(`[SmartBotWorker] ⚡ Instant Entry Trigger for ${setup.coin} @ $${livePrice} (Target $${lockedPrice}). Placing order now.`);
+        await this.executeSetupTrade(setup, false);
       } else {
         let nextStatus: FutureSetup['status'] = 'WATCHING';
         if (distancePercent <= 0.35) nextStatus = 'TRIGGER APPROACHING';
@@ -1244,6 +1251,113 @@ export class SmartBotWorker {
         }
       }
     }
+  }
+
+  /**
+   * Immediately re-scans a single coin from scratch with fresh candle & market data (e.g. after setup wait-window expiry).
+   */
+  public async rescanCoinFresh(coin: string): Promise<FutureSetup | null> {
+    const config = this.db.getConfig();
+    const prod = this.getOperationalFuturesProducts().find((p) => p.symbol === coin)
+      || this.products.find((p) => p.symbol === coin);
+    if (!prod) return null;
+
+    const openTrades = this.db.getTrades().filter((t) => t.status === 'OPEN');
+    if (openTrades.some((t) => t.coin === prod.symbol)) return null;
+
+    const quarantine = this.isCoinQuarantinedByCountdown(prod.symbol, 'ALL');
+    if (quarantine.isQuarantined) return null;
+
+    const ticker = this.getTickerForCoin(prod.symbol);
+    const livePrice = ticker
+      ? Number(ticker.mark_price) > 0
+        ? Number(ticker.mark_price)
+        : Number(ticker.close || 0)
+      : 0;
+    if (!ticker || livePrice <= 0) return null;
+
+    this.invalidateCandleCache(prod.symbol);
+
+    const enabledTfSet = new Set<string>([
+      ...(config.botScanningTimeframes || ['15m', '30m', '1h', '4h', '1d']),
+      ...(config.exchangeScanningTimeframes || ['15m', '30m', '1h', '4h', '1d']),
+    ]);
+
+    const [d1, h4, h1, m30, m15] = await Promise.all([
+      this.fetchClosedCandlesForTf(prod.symbol, '1d', true),
+      this.fetchClosedCandlesForTf(prod.symbol, '4h', true),
+      this.fetchClosedCandlesForTf(prod.symbol, '1h', true),
+      enabledTfSet.has('30m') ? this.fetchClosedCandlesForTf(prod.symbol, '30m', true) : Promise.resolve(undefined),
+      enabledTfSet.has('15m') ? this.fetchClosedCandlesForTf(prod.symbol, '15m', true) : Promise.resolve(undefined),
+    ]);
+
+    const candlesByTf: MultiTimeframeCandles = {
+      '1d': d1,
+      '4h': h4,
+      '1h': h1,
+      ...(m30 ? { '30m': m30 } : {}),
+      ...(m15 ? { '15m': m15 } : {}),
+    };
+
+    const { setup: newSetup, diagnostic } = this.setupEngine.evaluateDualStrategyWithDiagnostics(
+      prod,
+      ticker,
+      candlesByTf,
+      config
+    );
+
+    const updateDiag = (nextDiag: ScanCoinDiagnostic) => {
+      const idx = this.lastScanDiagnostics.findIndex((d) => d.coin === prod.symbol);
+      if (idx >= 0) this.lastScanDiagnostics[idx] = nextDiag;
+      else this.lastScanDiagnostics.push(nextDiag);
+    };
+
+    if (!newSetup) {
+      updateDiag(diagnostic);
+      return null;
+    }
+
+    const change24h = Number(ticker.price_change_percent_24h || 0);
+    const pcdPerm = this.pcdEngine.evaluateBreadthPermission(
+      newSetup.direction,
+      prod.symbol,
+      change24h,
+      config,
+      newSetup.strategyType
+    );
+    if (!pcdPerm.allowed) {
+      updateDiag({
+        ...diagnostic,
+        status: 'BLOCKED_PCD',
+        reason: `${newSetup.strategy} ready tha (${newSetup.direction} @ $${newSetup.entryPrice}), lekin PCD filter ne roka: ${pcdPerm.reason}`,
+      });
+      return null;
+    }
+
+    newSetup.id = `${newSetup.id}_R${Date.now().toString(36)}`;
+    newSetup.score = Math.min(99, newSetup.score + (pcdPerm.scoreBonus || 0));
+    newSetup.pcdReason = pcdPerm.reason;
+    newSetup.marketBreadthAtEntry = this.pcdEngine.getCachedState().regimeLabel;
+    newSetup.pcdVerdict = pcdPerm.reason.toLowerCase().includes('outlier') ? 'PCD OUTLIER EXEMPTION' : 'PCD APPROVED';
+    newSetup.triggerPrice = newSetup.entryPrice;
+
+    const researchedSetup = await this.newsResearch.researchSetup(newSetup, ticker).catch(() => ({
+      ...newSetup,
+      sourceLinks: this.newsResearch.getNewsForCoin(prod.symbol),
+    }));
+
+    this.db.saveSetup(researchedSetup);
+    updateDiag({
+      ...diagnostic,
+      score: researchedSetup.score,
+      status: 'SETUP_FOUND',
+    });
+    this.db.logCommand(
+      `FRESH_RESCAN_SETUP_${prod.symbol}`,
+      `Post-expiry fresh scan found ${researchedSetup.strategy} (${researchedSetup.timeframe}) ${researchedSetup.direction} @ $${researchedSetup.entryPrice}`,
+      'SUCCESS'
+    );
+    return researchedSetup;
   }
 
   /**
@@ -1866,25 +1980,28 @@ export class SmartBotWorker {
     );
 
     if (execResult.success && execResult.trade) {
-      // Exchange confirmed & filled
+      // Exchange confirmed & filled (Entry-Only: zero TP/SL attached on Delta Exchange; managed by Auto Close)
       execResult.trade.executionType = 'EXCHANGE_LIVE';
       execResult.trade.executionNote = isSideChangeOn
-        ? `Live Side-Changed Order Confirmed & Filled on Delta Exchange (${changedSideStr})`
-        : 'Live Order Confirmed & Filled on Delta Exchange';
+        ? `Entry-Only Live Side-Changed Order Filled on Delta (${changedSideStr}) — Auto Close Managed`
+        : 'Entry-Only Live Order Filled on Delta Exchange (No TP/SL; Auto Close Managed)';
       execResult.trade.orderNotPlacedReason = undefined;
-      execResult.trade.tp = targetTp;
-      execResult.trade.sl = targetSl;
+      execResult.trade.tp = 0;
+      execResult.trade.sl = 0;
+      execResult.trade.autoCloseManaged = true;
+      execResult.trade.referenceTp = targetTp;
+      execResult.trade.referenceSl = targetSl;
       execResult.trade.sideChangeEnabled = isSideChangeOn;
       execResult.trade.isSideChangedOrder = isSideChangeOn;
       execResult.trade.originalSetupSide = setup.direction;
       execResult.trade.sideChangeSlSetting = config.sideChangeSlMode || 'SL';
       execResult.trade.normalSetupSnapshot = normalSetupSnapshot;
       execResult.trade.timeframe = setup.timeframe || config.scanningTimeframe || '15m';
-      execResult.trade.strategy = setup.strategy || '1:5 Mathematical Confluence';
+      execResult.trade.strategy = setup.strategy || 'Dual Strategy Setup';
       execResult.trade.whyFormed = setup.whyFormed;
       execResult.trade.primaryReason = setup.primaryReason;
       execResult.trade.supportingReasons = setup.supportingReasons;
-      execResult.trade.pcdReason = setup.supportingReasons?.find((r) => r.toLowerCase().includes('pcd'));
+      execResult.trade.pcdReason = setup.pcdReason || setup.supportingReasons?.find((r) => r.toLowerCase().includes('pcd'));
       execResult.trade.marketBreadthAtEntry = this.pcdEngine.getCachedState().regimeLabel;
 
       setup.status = 'TRADE OPEN';
@@ -1893,18 +2010,18 @@ export class SmartBotWorker {
       setup.orderNotPlacedReason = undefined;
       setup.orderPlacedAt = new Date().toISOString();
       setup.reason = isSideChangeOn
-        ? `Side Changed Order Confirmed and Filled on Delta Exchange (${changedSideStr})`
-        : 'Order Confirmed and Filled on Delta Exchange';
+        ? `Side Changed Entry-Only Order Filled on Delta (${changedSideStr})`
+        : 'Entry-Only Order Filled on Delta Exchange (Auto Close Managed)';
 
       this.db.saveSetup(setup);
       this.db.saveTrade(execResult.trade);
       this.db.logCommand(
         `EXCHANGE LIVE ORDER PLACED: ${setup.coin} (${execResult.trade.side} ${execResult.trade.quantity} lot${isSideChangeOn ? ' - SIDE CHANGED' : ''})`,
-        `Real order successfully placed & confirmed on Delta Exchange. Order ID: ${execResult.trade.orderId}, Fill: $${execResult.trade.actualFillPrice}, SL: $${execResult.trade.sl}, TP: $${execResult.trade.tp}`,
+        `Entry-only order placed on Delta Exchange. Order ID: ${execResult.trade.orderId}, Fill: $${execResult.trade.actualFillPrice} | No Exchange TP/SL (Auto Close Managed).`,
         'SUCCESS'
       );
       console.log(
-        `[SmartBotWorker] Order CONFIRMED & FILLED by Delta Exchange for ${setup.coin}. Trade Open! Setup Entry = ${setup.entryPrice}, Actual Fill = ${execResult.trade.actualFillPrice}`
+        `[SmartBotWorker] Entry-Only Order FILLED on Delta Exchange for ${setup.coin} (${execResult.trade.quantity} lots @ $${execResult.trade.actualFillPrice}).`
       );
       return { success: true };
     } else {
@@ -2011,11 +2128,59 @@ export class SmartBotWorker {
             }
           }
         }
+        this.lastExchangeSyncAt = new Date().toISOString();
         await this.syncExchangePositionsWithLiveOrders();
       }
     } catch (err) {
       console.warn('[SmartBotWorker] Live position sync error:', err);
     }
+  }
+
+  /**
+   * Evaluates "Auto Close Order on Exchange" against live synchronized ROE % / PnL %.
+   * Guarded by in-flight locking and partial-exit state so triggers never double-fire.
+   */
+  public async evaluateAutoCloseForTrade(trade: TradeRecord, livePnlPercent?: number): Promise<boolean> {
+    const config = this.db.getConfig();
+    if (!config.autoCloseOnExchangeEnabled) return false;
+    if (trade.status !== 'OPEN') return false;
+    if (this.closingTradesInFlight.has(trade.tradeId)) return false;
+
+    const livePnl = livePnlPercent !== undefined ? livePnlPercent : (trade.pnlPercent || 0);
+    let shouldAutoClose = false;
+    let autoCloseReason = '';
+
+    if (config.autoCloseProfitPnlPercent !== null && config.autoCloseProfitPnlPercent !== undefined) {
+      if (livePnl >= config.autoCloseProfitPnlPercent) {
+        shouldAutoClose = true;
+        autoCloseReason = `AUTO CLOSE: Profit target reached (+${livePnl}% >= +${config.autoCloseProfitPnlPercent}%)`;
+      }
+    }
+
+    if (!shouldAutoClose && config.autoCloseLossPnlPercent !== null && config.autoCloseLossPnlPercent !== undefined) {
+      const maxLossThreshold = -Math.abs(config.autoCloseLossPnlPercent);
+      if (livePnl <= maxLossThreshold) {
+        shouldAutoClose = true;
+        autoCloseReason = `AUTO CLOSE: Loss threshold breached (${livePnl}% <= ${maxLossThreshold}%)`;
+      }
+    }
+
+    if (!shouldAutoClose) return false;
+
+    let targetQty: number | undefined = undefined;
+    if (config.autoCloseLotMode === 'CUSTOM' && config.autoCloseLotSize && config.autoCloseLotSize < trade.quantity) {
+      if (trade.autoClosePartialExecuted) {
+        // Partial auto-close already executed once for the remaining position
+        return false;
+      }
+      targetQty = config.autoCloseLotSize;
+    }
+
+    console.log(
+      `[SmartBotWorker] ⚡ Fast Auto Close triggered for ${trade.coin}: ${autoCloseReason} (Lots: ${targetQty || 'ALL'}, Live PnL: ${livePnl}%)`
+    );
+    const res = await this.closeTrade(trade.tradeId, targetQty, autoCloseReason);
+    return Boolean(res.success);
   }
 
   /**
@@ -2234,6 +2399,7 @@ export class SmartBotWorker {
         existingTrade.pnlPercent = deltaPnlPercent;
         (existingTrade as any).productId = pos.product_id;
         (existingTrade as any).isExchange = true;
+        existingTrade.lastExchangeSyncAt = this.lastExchangeSyncAt || new Date().toISOString();
 
         // Strictly preserve Side Change state ONLY if this specific trade was originally created as a Side Change order
         if (existingTrade.isSideChangedOrder || existingTrade.sideChangeEnabled) {
@@ -2248,6 +2414,7 @@ export class SmartBotWorker {
         }
 
         this.db.saveTrade(existingTrade);
+        await this.evaluateAutoCloseForTrade(existingTrade, deltaPnlPercent);
       } else {
         // Position exists on Delta Exchange but not in db -> auto-import using real exchange orders (0 if unset)
         const now = new Date().toISOString();
@@ -2266,6 +2433,7 @@ export class SmartBotWorker {
           currentPrice: markPrice > 0 ? markPrice : entryPrice,
           tp: exchOrders.tp,
           sl: exchOrders.sl,
+          autoCloseManaged: exchOrders.tp === 0 && exchOrders.sl === 0,
           liquidationPrice,
           quantity,
           contractValue: contractVal,
@@ -2288,15 +2456,20 @@ export class SmartBotWorker {
           isSideChangedOrder: false,
           originalSetupSide: undefined,
           sideChangeSlSetting: undefined,
+          lastExchangeSyncAt: this.lastExchangeSyncAt || now,
           productId: pos.product_id,
           isExchange: true,
         } as any;
         this.db.saveTrade(importedTrade);
+        await this.evaluateAutoCloseForTrade(importedTrade, deltaPnlPercent);
       }
     }
 
     // 2. Check for any previously OPEN exchange trades that have CLOSED on Delta Exchange
     for (const trade of exchangeOpenTrades) {
+      if (this.closingTradesInFlight.has(trade.tradeId)) continue;
+      const recentClose = this.coinCloseCooldowns.get(trade.coin);
+      if (recentClose && Date.now() - recentClose.closedAt < 5000) continue;
       const symbolMatch = this.getExchangePositionForTrade(trade);
       const isStillOpenOnExchange = symbolMatch && Number(symbolMatch.size || 0) !== 0;
 
@@ -2534,9 +2707,13 @@ export class SmartBotWorker {
         }
       }
 
-      // Closed-Candle Exit Evaluation (Chandelier Trailing Stop, EMA50 Cross Exit, Strategy B 12-Candle Time Stop)
+      // Closed-Candle Exit Evaluation ONLY applies to Paper / Bot-Virtual simulated trades (NEVER entry-only live exchange trades managed by Auto Close)
+      const isLiveOrAutoCloseManaged =
+        trade.executionType === 'EXCHANGE_LIVE' ||
+        Boolean(trade.autoCloseManaged) ||
+        ((trade.tp || 0) <= 0 && (trade.sl || 0) <= 0);
       const tradeTf = (['1d', '4h', '1h', '30m', '15m'].includes(trade.timeframe || '') ? trade.timeframe : '1h') as '1d' | '4h' | '1h' | '30m' | '15m';
-      if (trade.instrumentType !== 'Arbitrage') {
+      if (!isLiveOrAutoCloseManaged && trade.instrumentType !== 'Arbitrage') {
         const closedEntryCandles = await this.fetchClosedCandlesForTf(trade.coin, tradeTf);
         if (closedEntryCandles.length >= 25) {
           const exitEval = this.setupEngine.evaluateOpenTradeClosedCandle(trade, closedEntryCandles, config);
@@ -2545,9 +2722,6 @@ export class SmartBotWorker {
           if (exitEval.newChandelierStop) trade.chandelierStop = exitEval.newChandelierStop;
           if (exitEval.newSl && exitEval.newSl !== trade.sl) {
             trade.sl = exitEval.newSl;
-            if (trade.executionType === 'EXCHANGE_LIVE') {
-              await this.orderManager.updateStopLoss(trade, exitEval.newSl, this.client, this.products).catch(() => {});
-            }
           }
           if (exitEval.shouldExit) {
             console.log(`[SmartBotWorker] ${trade.coin} closed-candle exit triggered: ${exitEval.notes}`);
@@ -2558,37 +2732,8 @@ export class SmartBotWorker {
       }
 
       // AUTO CLOSE ORDER ON EXCHANGE (Automated fast exit when live PnL % hits target profit or loss thresholds)
-      if (config.autoCloseOnExchangeEnabled) {
-        const livePnl = trade.pnlPercent || 0;
-        let shouldAutoClose = false;
-        let autoCloseReason = '';
-
-        // 1. Profit Target Auto-Close (e.g. 100%, 120%, 150%, 200%, 300%, 500% or custom)
-        if (config.autoCloseProfitPnlPercent !== null && config.autoCloseProfitPnlPercent !== undefined) {
-          if (livePnl >= config.autoCloseProfitPnlPercent) {
-            shouldAutoClose = true;
-            autoCloseReason = `AUTO CLOSE: Profit target reached (+${livePnl}% >= +${config.autoCloseProfitPnlPercent}%)`;
-          }
-        }
-
-        // 2. Loss Limit Auto-Close (e.g. 20%, 50%, 80%, 100% loss)
-        if (!shouldAutoClose && config.autoCloseLossPnlPercent !== null && config.autoCloseLossPnlPercent !== undefined) {
-          const maxLossThreshold = -Math.abs(config.autoCloseLossPnlPercent);
-          if (livePnl <= maxLossThreshold) {
-            shouldAutoClose = true;
-            autoCloseReason = `AUTO CLOSE: Loss threshold breached (${livePnl}% <= ${maxLossThreshold}%)`;
-          }
-        }
-
-        if (shouldAutoClose) {
-          const targetQty = config.autoCloseLotMode === 'CUSTOM' && config.autoCloseLotSize && config.autoCloseLotSize < trade.quantity
-            ? config.autoCloseLotSize
-            : undefined;
-
-          console.log(`[SmartBotWorker] ⚡ Fast Auto Close triggered for ${trade.coin} on Delta Exchange: ${autoCloseReason} (Lots: ${targetQty || 'ALL'}, Live PnL: ${livePnl}%)`);
-          await this.closeTrade(trade.tradeId, targetQty, autoCloseReason);
-          continue;
-        }
+      if (await this.evaluateAutoCloseForTrade(trade, trade.pnlPercent)) {
+        continue;
       }
 
       if (!isExchangeAlreadyClosed) {
@@ -2833,114 +2978,122 @@ export class SmartBotWorker {
     closeQuantity?: number,
     customReason?: string
   ): Promise<{ success: boolean; trade?: TradeRecord; isPartial?: boolean; error?: string }> {
-    const trades = this.db.getTrades();
-    const trade = trades.find((t) => t.tradeId === tradeId);
-    if (!trade) {
-      return { success: false, error: `Trade ${tradeId} not found` };
+    if (this.closingTradesInFlight.has(tradeId)) {
+      return { success: false, error: `Close already in progress for ${tradeId}` };
     }
+    this.closingTradesInFlight.add(tradeId);
 
-    const ticker = this.liveTickers.get(trade.coin);
-    const currentPrice = ticker?.mark_price || ticker?.close || trade.currentPrice || trade.entryPrice;
+    try {
+      const trades = this.db.getTrades();
+      const trade = trades.find((t) => t.tradeId === tradeId);
+      if (!trade) {
+        return { success: false, error: `Trade ${tradeId} not found` };
+      }
 
-    const res = await this.orderManager.closeTradeMarket(
-      trade,
-      currentPrice,
-      this.client,
-      this.products,
-      closeQuantity,
-      customReason
-    );
+      const ticker = this.liveTickers.get(trade.coin);
+      const currentPrice = ticker?.mark_price || ticker?.close || trade.currentPrice || trade.entryPrice;
 
-    if (res.success && res.trade) {
-      const isPartial = Boolean(res.isPartial);
-      const closeReasonLabel = customReason || 'MANUAL CLOSE';
+      const res = await this.orderManager.closeTradeMarket(
+        trade,
+        currentPrice,
+        this.client,
+        this.products,
+        closeQuantity,
+        customReason
+      );
 
-      if (isPartial) {
-        // Partial lot exit: Update open trade with remaining lots
+      if (res.success && res.trade) {
+        const isPartial = Boolean(res.isPartial);
+        const closeReasonLabel = customReason || 'MANUAL CLOSE';
+
+        if (isPartial) {
+          // Partial lot exit: mark autoClosePartialExecuted so 2s Auto Close checks don't repeat-close the remaining balance
+          res.trade.autoClosePartialExecuted = true;
+          this.db.saveTrade(res.trade);
+
+          const openTime = trade.createdAt || new Date().toISOString();
+          const now = new Date().toISOString();
+          const durationMinutes = Math.max(1, Math.round((new Date(now).getTime() - new Date(openTime).getTime()) / 60000));
+          const days = Math.floor(durationMinutes / 1440);
+          const hours = Math.floor((durationMinutes % 1440) / 60);
+          const mins = durationMinutes % 60;
+          const durationFormatted = days > 0 ? `${days}d ${hours}h ${mins}m` : hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
+
+          const partialHistoryRecord: SetupHistoryRecord = {
+            id: `HIST_PARTIAL_${trade.tradeId}_${Date.now()}`,
+            setupId: trade.setupId,
+            tradeId: trade.tradeId,
+            orderId: trade.orderId,
+            timestamp: openTime,
+            openedAt: openTime,
+            closedAt: now,
+            durationMinutes,
+            durationFormatted,
+            coin: trade.coin,
+            exchange: 'Delta',
+            direction: trade.side === 'BUY' ? 'BUY/LONG' : 'SELL/SHORT',
+            entryPrice: trade.entryPrice,
+            actualFillPrice: trade.actualFillPrice,
+            tp1: trade.tp,
+            sl: trade.sl,
+            exitPrice: res.trade.exitPrice || currentPrice,
+            outcome: closeReasonLabel.includes('PROFIT') ? 'TP HIT' : closeReasonLabel.includes('LOSS') ? 'SL HIT' : 'MANUAL CLOSE',
+            closeReason: closeReasonLabel as any,
+            timeframe: trade.timeframe || '15m',
+            setupCreatedAt: trade.setupCreatedAt || openTime,
+            liquidationPrice: trade.liquidationPrice,
+            realizedPnl: res.trade.realizedPnl || 0,
+            pnlPercent: res.trade.pnlPercent || 0,
+            riskRewardAchieved: Math.abs((trade.actualFillPrice || trade.entryPrice) - (trade.sl || 0)) > 0
+              ? Math.round((Math.abs((res.trade.exitPrice || currentPrice) - (trade.actualFillPrice || trade.entryPrice)) / Math.abs((trade.actualFillPrice || trade.entryPrice) - (trade.sl || 0))) * 100) / 100
+              : 0,
+            riskReward: Math.abs((trade.actualFillPrice || trade.entryPrice) - (trade.sl || 0)) > 0 && trade.tp > 0
+              ? Math.round((Math.abs(trade.tp - (trade.actualFillPrice || trade.entryPrice)) / Math.abs((trade.actualFillPrice || trade.entryPrice) - (trade.sl || 0))) * 100) / 100
+              : 0,
+            executionMode: trade.executionType === 'EXCHANGE_LIVE' ? 'EXCHANGE' : 'BOT_SIMULATED',
+            executionType: trade.executionType || 'BOT_VIRTUAL',
+            whyFormed: trade.whyFormed || `Active position managed on Delta Exchange`,
+            primaryReason: `Partial Lot Auto-Close (${res.closedQuantity} lots)`,
+            supportingReasons: trade.supportingReasons || [],
+            outcomeReason: `Partial position exit: Closed ${res.closedQuantity} lots at $${res.trade.exitPrice || currentPrice}. Reason: ${closeReasonLabel}. Remaining: ${res.trade.quantity} lots open.`,
+            score: 80,
+            leverage: trade.leverage,
+            capitalUsed: trade.capitalUsed,
+            partialProfitBooked: true,
+            partialProfitBookedAt: now,
+            partialProfitBookedPrice: res.trade.exitPrice || currentPrice,
+            partialProfitBookedPnl: res.trade.realizedPnl || 0,
+          };
+          this.db.saveHistory(partialHistoryRecord);
+          this.db.logCommand(
+            `AUTO_CLOSE_PARTIAL_${trade.coin}`,
+            `⚡ Partial exit: ${res.closedQuantity} lots closed on Delta Exchange at $${res.trade.exitPrice || currentPrice} (${closeReasonLabel}). Remaining ${res.trade.quantity} lots active.`,
+            'SUCCESS'
+          );
+
+          return { success: true, trade: res.trade, isPartial: true };
+        }
+
+        // FULL CLOSE: Set cooldown immediately before DB settle to prevent re-import race condition
+        this.coinCloseCooldowns.set(trade.coin, { closedAt: Date.now(), reason: closeReasonLabel });
+        if (res.trade.normalSetupSnapshot) {
+          res.trade.normalSetupSnapshot.status = closeReasonLabel as any;
+          res.trade.normalSetupSnapshot.exitPrice = res.trade.exitPrice || currentPrice;
+          res.trade.normalSetupSnapshot.closedAt = res.trade.closedAt || new Date().toISOString();
+        }
+        res.trade.exchangeOrderStatus = closeReasonLabel as any;
+        res.trade.exchangeOrderExitPrice = res.trade.exitPrice || currentPrice;
+        res.trade.exchangeOrderClosedAt = res.trade.closedAt || new Date().toISOString();
         this.db.saveTrade(res.trade);
 
-        const openTime = trade.createdAt || new Date().toISOString();
-        const now = new Date().toISOString();
-        const durationMinutes = Math.max(1, Math.round((new Date(now).getTime() - new Date(openTime).getTime()) / 60000));
-        const days = Math.floor(durationMinutes / 1440);
-        const hours = Math.floor((durationMinutes % 1440) / 60);
-        const mins = durationMinutes % 60;
-        const durationFormatted = days > 0 ? `${days}d ${hours}h ${mins}m` : hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
-
-        const partialHistoryRecord: SetupHistoryRecord = {
-          id: `HIST_PARTIAL_${trade.tradeId}_${Date.now()}`,
-          setupId: trade.setupId,
-          tradeId: trade.tradeId,
-          orderId: trade.orderId,
-          timestamp: openTime,
-          openedAt: openTime,
-          closedAt: now,
-          durationMinutes,
-          durationFormatted,
-          coin: trade.coin,
-          exchange: 'Delta',
-          direction: trade.side === 'BUY' ? 'BUY/LONG' : 'SELL/SHORT',
-          entryPrice: trade.entryPrice,
-          actualFillPrice: trade.actualFillPrice,
-          tp1: trade.tp,
-          sl: trade.sl,
-          exitPrice: res.trade.exitPrice || currentPrice,
-          outcome: closeReasonLabel.includes('PROFIT') ? 'TP HIT' : closeReasonLabel.includes('LOSS') ? 'SL HIT' : 'MANUAL CLOSE',
-          closeReason: closeReasonLabel as any,
-          timeframe: trade.timeframe || '15m',
-          setupCreatedAt: trade.setupCreatedAt || openTime,
-          liquidationPrice: trade.liquidationPrice,
-          realizedPnl: res.trade.realizedPnl || 0,
-          pnlPercent: res.trade.pnlPercent || 0,
-          riskRewardAchieved: Math.abs((trade.actualFillPrice || trade.entryPrice) - (trade.sl || 0)) > 0
-            ? Math.round((Math.abs((res.trade.exitPrice || currentPrice) - (trade.actualFillPrice || trade.entryPrice)) / Math.abs((trade.actualFillPrice || trade.entryPrice) - (trade.sl || 0))) * 100) / 100
-            : 0,
-          riskReward: Math.abs((trade.actualFillPrice || trade.entryPrice) - (trade.sl || 0)) > 0 && trade.tp > 0
-            ? Math.round((Math.abs(trade.tp - (trade.actualFillPrice || trade.entryPrice)) / Math.abs((trade.actualFillPrice || trade.entryPrice) - (trade.sl || 0))) * 100) / 100
-            : 0,
-          executionMode: trade.executionType === 'EXCHANGE_LIVE' ? 'EXCHANGE' : 'BOT_SIMULATED',
-          executionType: trade.executionType || 'BOT_VIRTUAL',
-          whyFormed: trade.whyFormed || `Active position managed on Delta Exchange`,
-          primaryReason: `Partial Lot Auto-Close (${res.closedQuantity} lots)`,
-          supportingReasons: trade.supportingReasons || [],
-          outcomeReason: `Partial position exit: Closed ${res.closedQuantity} lots at $${res.trade.exitPrice || currentPrice}. Reason: ${closeReasonLabel}. Remaining: ${res.trade.quantity} lots active targeting TP.`,
-          score: 80,
-          leverage: trade.leverage,
-          capitalUsed: trade.capitalUsed,
-          partialProfitBooked: true,
-          partialProfitBookedAt: now,
-          partialProfitBookedPrice: res.trade.exitPrice || currentPrice,
-          partialProfitBookedPnl: res.trade.realizedPnl || 0,
-        };
-        this.db.saveHistory(partialHistoryRecord);
-        this.db.logCommand(
-          `AUTO_CLOSE_PARTIAL_${trade.coin}`,
-          `⚡ Partial exit: ${res.closedQuantity} lots closed on Delta Exchange at $${res.trade.exitPrice || currentPrice} (${closeReasonLabel}). Remaining ${res.trade.quantity} lots targeting setup TP.`,
-          'SUCCESS'
+        // Quarantines coin under Countdown Expiry Engine & settles state
+        this.registerTradeCloseCountdown(
+          trade.coin,
+          trade.timeframe || '15m',
+          closeReasonLabel,
+          trade.tradeId,
+          trade.orderId
         );
-
-        return { success: true, trade: res.trade, isPartial: true };
-      }
-
-      // FULL CLOSE: Complete position liquidation & cleanup
-      if (res.trade.normalSetupSnapshot) {
-        res.trade.normalSetupSnapshot.status = closeReasonLabel as any;
-        res.trade.normalSetupSnapshot.exitPrice = res.trade.exitPrice || currentPrice;
-        res.trade.normalSetupSnapshot.closedAt = res.trade.closedAt || new Date().toISOString();
-      }
-      res.trade.exchangeOrderStatus = closeReasonLabel as any;
-      res.trade.exchangeOrderExitPrice = res.trade.exitPrice || currentPrice;
-      res.trade.exchangeOrderClosedAt = res.trade.closedAt || new Date().toISOString();
-      this.db.saveTrade(res.trade);
-
-      // Quarantines coin under Countdown Expiry Engine & settles state
-      this.registerTradeCloseCountdown(
-        trade.coin,
-        trade.timeframe || '15m',
-        closeReasonLabel,
-        trade.tradeId,
-        trade.orderId
-      );
 
       // Cancel lingering orders for this product on Delta Exchange
       const prod = this.products.find((p) => p.symbol === trade.coin);
@@ -3045,7 +3198,10 @@ export class SmartBotWorker {
       return { success: true, trade: res.trade, isPartial: false };
     }
 
-    return { success: false, error: res.error || 'Failed to close trade' };
+      return { success: false, error: res.error || 'Failed to close trade' };
+    } finally {
+      this.closingTradesInFlight.delete(tradeId);
+    }
   }
 
   /**

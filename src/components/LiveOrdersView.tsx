@@ -31,6 +31,7 @@ import {
   Coins,
   Settings,
   Flame,
+  RefreshCw,
 } from 'lucide-react';
 import type { TradeRecord, ExchangeConfig } from '../types/index.js';
 import { PriceTransitionCell } from './PriceTransitionCell.js';
@@ -58,6 +59,8 @@ interface LiveOrdersViewProps {
     lotMode?: 'ALL' | 'CUSTOM';
     lotSize?: number;
   }) => Promise<{ success: boolean; error?: string }>;
+  lastExchangeSyncAt?: string;
+  onSyncLiveOrders?: () => Promise<{ success: boolean; error?: string }>;
 }
 
 export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
@@ -70,6 +73,8 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
   onClearDay,
   onClearAllTrades,
   onUpdateAutoCloseSettings,
+  lastExchangeSyncAt,
+  onSyncLiveOrders,
 }) => {
   const [activeTab, setActiveTab] = useState<'OPEN' | 'TP HIT' | 'SL HIT' | 'CLOSED' | 'ALL'>('OPEN');
   const [executionFilter, setExecutionFilter] = useState<'ALL' | 'BOT_VIRTUAL' | 'EXCHANGE_LIVE' | 'SIDE_CHANGED'>('ALL');
@@ -113,6 +118,20 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
   const [autoCloseSaveSuccess, setAutoCloseSaveSuccess] = useState(false);
   const [isAutoClosePanelOpen, setIsAutoClosePanelOpen] = useState(true);
   const [manualCloseLot, setManualCloseLot] = useState<string>('ALL');
+  const [isSyncingLive, setIsSyncingLive] = useState(false);
+
+  const handleSyncLiveNow = async () => {
+    if (!onSyncLiveOrders) return;
+    setIsSyncingLive(true);
+    try {
+      const res = await onSyncLiveOrders();
+      if (!res.success && res.error) {
+        setCloseStatusMsg({ type: 'error', message: res.error });
+      }
+    } finally {
+      setIsSyncingLive(false);
+    }
+  };
 
   React.useEffect(() => {
     if (config) {
@@ -426,8 +445,8 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
       t.strategy || (t.strategyType === 'TREND_A' ? 'Strategy A: Trend' : t.strategyType === 'MEAN_REV_B' ? 'Strategy B: Mean Rev' : 'Dual-Strategy'),
       t.entryPrice,
       t.actualFillPrice || t.entryPrice,
-      t.tp > 0 ? t.tp : 'Trailing (Chandelier/EMA50)',
-      t.sl,
+      t.tp > 0 ? t.tp : (t.autoCloseManaged || (t.executionType !== 'BOT_VIRTUAL' && t.sl <= 0) ? 'Auto Close' : 'Trailing (Chandelier/EMA50)'),
+      t.sl > 0 ? t.sl : 'None (Auto Close)',
       t.exitPrice || t.currentPrice || '',
       t.quantity,
       t.leverage,
@@ -739,11 +758,15 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
               </div>
               <div className="p-2.5 bg-[#070b13] rounded-lg border border-zinc-800/80">
                 <span className="text-[10px] text-zinc-500 block uppercase font-bold">Changed TP Target</span>
-                <span className="text-sm font-bold text-emerald-400">{t.tp > 0 ? `$${t.tp}` : 'Trailing'}</span>
+                <span className="text-sm font-bold text-emerald-400">
+                  {t.tp > 0 ? `$${t.tp}` : (t.autoCloseManaged || (t.executionType !== 'BOT_VIRTUAL' && t.sl <= 0) ? 'Auto Close' : 'Trailing')}
+                </span>
               </div>
               <div className="p-2.5 bg-[#070b13] rounded-lg border border-zinc-800/80">
                 <span className="text-[10px] text-zinc-500 block uppercase font-bold">Changed Stop Loss</span>
-                <span className="text-sm font-bold text-rose-400">${t.sl}</span>
+                <span className="text-sm font-bold text-rose-400">
+                  {t.sl > 0 ? `$${t.sl}` : 'Auto Close'}
+                </span>
               </div>
             </div>
 
@@ -959,8 +982,25 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
             </div>
           </div>
 
-          {/* Master Enable/Disable Switch */}
-          <div className="flex items-center gap-2 self-start md:self-auto">
+          {/* Master Enable/Disable Switch + Live Exchange Sync */}
+          <div className="flex items-center gap-2 self-start md:self-auto flex-wrap">
+            {lastExchangeSyncAt && (
+              <span className="px-2 py-1 rounded-lg bg-[#080d16] border border-zinc-800 text-[10px] text-sky-300 font-bold">
+                Synced: {new Date(lastExchangeSyncAt).toLocaleTimeString()}
+              </span>
+            )}
+            {onSyncLiveOrders && (
+              <button
+                type="button"
+                onClick={handleSyncLiveNow}
+                disabled={isSyncingLive}
+                className="px-3 py-2 rounded-xl font-bold text-xs bg-sky-950 hover:bg-sky-900 text-sky-300 border border-sky-600/80 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                title="Sync live open positions & ROE% directly from Delta Exchange now"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingLive ? 'animate-spin' : ''}`} />
+                <span>{isSyncingLive ? 'Syncing...' : 'Sync Live Exchange'}</span>
+              </button>
+            )}
             <button
               onClick={() => handleSaveAutoClose({ enabled: !autoCloseEnabled })}
               disabled={isSavingAutoClose}
@@ -1699,11 +1739,11 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
                               </td>
 
                               <td className="py-2.5 px-3 text-emerald-400 font-bold">
-                                {t.tp > 0 ? `$${t.tp}` : 'Trailing'}
+                                {t.tp > 0 ? `$${t.tp}` : (t.autoCloseManaged || (t.executionType !== 'BOT_VIRTUAL' && t.sl <= 0) ? 'Auto Close' : 'Trailing')}
                               </td>
 
                               <td className="py-2.5 px-3 text-rose-400 font-bold">
-                                ${t.sl}
+                                {t.sl > 0 ? `$${t.sl}` : 'Auto Close'}
                               </td>
 
                               <td className="py-2.5 px-3 text-zinc-200">
@@ -2141,18 +2181,62 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
                           </td>
 
                           <td className="py-2.5 px-3 text-emerald-400 font-bold">
-                            {t.tp > 0 ? `$${t.tp}` : 'Trailing'}
+                            {t.tp > 0 ? (
+                              `$${t.tp}`
+                            ) : (t.autoCloseManaged || (t.executionType !== 'BOT_VIRTUAL' && t.sl <= 0)) ? (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-700/70 text-[10px]">
+                                Auto Close
+                              </span>
+                            ) : (
+                              'Trailing'
+                            )}
                           </td>
-                          <td className="py-2.5 px-3 text-rose-400 font-bold">${t.sl}</td>
+                          <td className="py-2.5 px-3 text-rose-400 font-bold">
+                            {t.sl > 0 ? (
+                              `$${t.sl}`
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-700 text-[10px]">
+                                No SL (Auto Close)
+                              </span>
+                            )}
+                          </td>
 
                           <td className="py-2.5 px-3">
                             <div>{t.quantity}</div>
                             <div className="text-[10px] text-zinc-500">${t.capitalUsed?.toFixed(1)} margin</div>
                           </td>
 
-                          {/* Exit / Trailing State */}
+                          {/* Exit / Trailing / Auto Close State */}
                           <td className="py-2.5 px-3">
-                            {(!t.tp || t.tp <= 0) ? (
+                            {(t.autoCloseManaged || (t.executionType !== 'BOT_VIRTUAL' && t.tp <= 0 && t.sl <= 0)) ? (
+                              <div className="space-y-1 min-w-[130px]">
+                                <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                  autoCloseEnabled
+                                    ? 'bg-amber-950 text-amber-300 border-amber-600'
+                                    : 'bg-zinc-900 text-zinc-400 border-zinc-700'
+                                }`}>
+                                  <Zap className="w-2.5 h-2.5" />
+                                  {autoCloseEnabled ? 'Auto Close Synced' : 'Entry-Only (Auto Off)'}
+                                </span>
+                                {autoCloseEnabled && t.status === 'OPEN' && (
+                                  <div className="text-[9.5px] font-mono text-zinc-400 space-y-0.5">
+                                    <div>
+                                      ROE <strong className={(t.pnlPercent || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}>{t.pnlPercent || 0}%</strong>
+                                      {autoCloseProfit ? <span className="text-emerald-400"> / +{autoCloseProfit}%</span> : null}
+                                      {autoCloseLoss ? <span className="text-rose-400"> | -{autoCloseLoss}%</span> : null}
+                                    </div>
+                                    {autoCloseProfit && autoCloseProfit > 0 && (t.pnlPercent || 0) >= 0 && (
+                                      <div className="w-full h-1 bg-zinc-800 rounded overflow-hidden">
+                                        <div
+                                          className="h-full bg-emerald-500 transition-all"
+                                          style={{ width: `${Math.min(100, Math.max(0, ((t.pnlPercent || 0) / autoCloseProfit) * 100))}%` }}
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (!t.tp || t.tp <= 0) ? (
                               <div className="space-y-0.5">
                                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-sky-950 text-sky-300 border border-sky-700 font-bold">
                                   Chandelier + EMA50
@@ -3006,12 +3090,16 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
                 <span className="text-white font-bold font-mono text-sm">${selectedTradeForDetails.entryPrice}</span>
               </div>
               <div className="p-2.5 bg-[#090d16] rounded-xl border border-zinc-800">
-                <span className="text-zinc-500 block text-[10px]">1:5 TP TARGET</span>
-                <span className="text-emerald-400 font-bold font-mono text-sm">${selectedTradeForDetails.tp}</span>
+                <span className="text-zinc-500 block text-[10px]">TAKE PROFIT</span>
+                <span className="text-emerald-400 font-bold font-mono text-sm">
+                  {selectedTradeForDetails.tp > 0 ? `$${selectedTradeForDetails.tp}` : (selectedTradeForDetails.autoCloseManaged ? 'Auto Close' : 'Trailing')}
+                </span>
               </div>
               <div className="p-2.5 bg-[#090d16] rounded-xl border border-zinc-800">
                 <span className="text-zinc-500 block text-[10px]">STOP LOSS</span>
-                <span className="text-rose-400 font-bold font-mono text-sm">${selectedTradeForDetails.sl}</span>
+                <span className="text-rose-400 font-bold font-mono text-sm">
+                  {selectedTradeForDetails.sl > 0 ? `$${selectedTradeForDetails.sl}` : 'Auto Close'}
+                </span>
               </div>
               <div className="p-2.5 bg-[#090d16] rounded-xl border border-zinc-800">
                 <span className="text-zinc-500 block text-[10px]">LIVE P&L</span>

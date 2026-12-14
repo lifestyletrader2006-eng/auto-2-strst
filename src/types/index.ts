@@ -410,6 +410,8 @@ export interface FutureSetup {
   contractValue?: number;
   tickSize?: string;
   fundingRateAtSignal?: number;
+  expiresAt?: string;
+  expiryDurationHours?: number;
 }
 
 export interface TradeRecord {
@@ -500,6 +502,15 @@ export interface TradeRecord {
   orderFillVerified?: boolean;
   fallbackFromTimeframe?: string;
   riskUsd?: number;
+  autoCloseManaged?: boolean;
+  referenceTp?: number;
+  referenceSl?: number;
+  autoClosePartialExecuted?: boolean;
+  lastExchangeSyncAt?: string;
+  direction?: 'BUY/LONG' | 'SELL/SHORT';
+  regimeAtEntry?: string;
+  rsiAtEntry?: number;
+  adxAtEntry?: number;
 }
 
 export interface OptionChainItem {
@@ -739,6 +750,7 @@ export interface BotStatusState {
   activeEnvironment: DeltaEnvironment;
   isReadMode: boolean;
   autoTradeEnabled: boolean;
+  lastExchangeSyncAt?: string;
 }
 
 export type SetupTimeframe = '15m' | '30m' | '1h' | '4h' | '1d';

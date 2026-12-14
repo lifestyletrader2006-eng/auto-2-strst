@@ -764,8 +764,13 @@ export default function App() {
 
                 const hasFixedTp = Number.isFinite(t.tp) && t.tp > 0;
 
-                // 50% TP Progress calculation (only when fixed TP > 0)
-                if (hasFixedTp) {
+                const isAutoCloseManaged =
+                  t.executionType === 'EXCHANGE_LIVE' ||
+                  Boolean(t.autoCloseManaged) ||
+                  (!hasFixedTp && t.sl <= 0);
+
+                // 50% TP Progress calculation (only for Bot Virtual trades with fixed TP > 0)
+                if (hasFixedTp && !isAutoCloseManaged) {
                   const halfTpPrice = (fillPrice + t.tp) / 2;
                   const hitHalfTp = isBuy ? (tickLivePrice >= halfTpPrice) : (tickLivePrice <= halfTpPrice);
                   if (hitHalfTp && !partialProfitBooked) {
@@ -776,9 +781,9 @@ export default function App() {
                   }
                 }
 
-                // Live TP / SL check (Strategy A with tp === 0 uses Chandelier/EMA50 server-side exit)
-                const hitTp = hasFixedTp ? (isBuy ? (tickLivePrice >= t.tp) : (tickLivePrice <= t.tp)) : false;
-                const hitSl = t.sl > 0 ? (isBuy ? (tickLivePrice <= t.sl) : (tickLivePrice >= t.sl)) : false;
+                // Live TP / SL check (disabled for EXCHANGE_LIVE / Auto Close managed trades — backend controls exits)
+                const hitTp = !isAutoCloseManaged && hasFixedTp ? (isBuy ? (tickLivePrice >= t.tp) : (tickLivePrice <= t.tp)) : false;
+                const hitSl = !isAutoCloseManaged && t.sl > 0 ? (isBuy ? (tickLivePrice <= t.sl) : (tickLivePrice >= t.sl)) : false;
 
                 let normalSetupSnapshot = t.normalSetupSnapshot;
                 let exchangeOrderStatus = t.exchangeOrderStatus || 'OPEN';
@@ -1241,6 +1246,8 @@ export default function App() {
       const data = await res.json();
       if (res.ok && data.success && data.config) {
         setConfig(data.config);
+        if (Array.isArray(data.trades)) setTrades(data.trades);
+        if (data.status) setStatus(data.status);
         addAlert({
           type: 'TRIGGER',
           title: 'Auto Close Settings Updated',
@@ -1253,6 +1260,22 @@ export default function App() {
       return { success: false, error: data.error || 'Failed to update auto close settings' };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error' };
+    }
+  };
+
+  // Manual Force Sync with Delta Exchange live open positions & ROE%
+  const handleSyncLiveOrders = async () => {
+    try {
+      const res = await fetch('/api/trades/sync-live', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        if (Array.isArray(data.trades)) setTrades(data.trades);
+        if (data.status) setStatus(data.status);
+        return { success: true };
+      }
+      return { success: false, error: data.error || 'Live exchange sync failed' };
+    } catch (err: any) {
+      return { success: false, error: err.message || 'Network error syncing live positions' };
     }
   };
 
@@ -1715,6 +1738,8 @@ export default function App() {
             onClearDay={handleClearDay}
             onClearAllTrades={handleClearAllTrades}
             onUpdateAutoCloseSettings={handleUpdateAutoCloseSettings}
+            lastExchangeSyncAt={status.lastExchangeSyncAt}
+            onSyncLiveOrders={handleSyncLiveOrders}
           />
         )}
 

@@ -245,42 +245,8 @@ export class OrderManager {
       const fillVerified = orderState === 'closed' || orderState === 'filled' || Number(orderData.unfilled_size) === 0;
       const fillPrice = parseFloat(orderData.average_fill_price || orderData.limit_price || String(limitPriceNum));
 
-      // 4. Attach SL / TP Bracket Order on Delta Exchange
-      if (cleanSl || cleanTp) {
-        try {
-          const bracketRes = await client.placeBracketOrder(targetProductId, cleanSl, cleanTp);
-          if ('isError' in bracketRes && bracketRes.deltaCode !== 'bracket_order_exists') {
-            const exitSide = finalSide === 'buy' ? 'sell' : 'buy';
-            if (cleanSl) {
-              await client.placeOrder({
-                product_id: targetProductId,
-                size: contractSize,
-                side: exitSide,
-                order_type: 'market_order',
-                stop_order_type: 'stop_loss_order',
-                stop_price: cleanSl,
-                reduce_only: true,
-                client_order_id: `SL_${cleanCoin}_${Date.now().toString(36)}`.slice(0, 32),
-              } as any);
-            }
-            if (cleanTp) {
-              await client.placeOrder({
-                product_id: targetProductId,
-                size: contractSize,
-                side: exitSide,
-                order_type: 'market_order',
-                stop_order_type: 'take_profit_order',
-                stop_price: cleanTp,
-                reduce_only: true,
-                client_order_id: `TP_${cleanCoin}_${Date.now().toString(36)}`.slice(0, 32),
-              } as any);
-            }
-          }
-        } catch (bracketErr) {
-          console.warn('[OrderManager] Bracket TP/SL attachment warning:', bracketErr);
-        }
-      }
-
+      // 4. Entry-Only Exchange Execution: DO NOT attach SL or TP orders on Delta Exchange.
+      // Position exits are managed exclusively by "Auto Close Order on Exchange" (Live Orders tab).
       const tradeId = `TRD_${setup.coin}_${Date.now()}`;
       const notional = fillPrice * contractSize * contractValue;
       const newTrade: TradeRecord = {
@@ -294,8 +260,11 @@ export class OrderManager {
         entryPrice: limitPriceNum,
         actualFillPrice: fillPrice,
         currentPrice: setup.currentPrice || fillPrice,
-        tp: finalTp,
-        sl: finalSl,
+        tp: 0,
+        sl: 0,
+        autoCloseManaged: true,
+        referenceTp: finalTp,
+        referenceSl: finalSl,
         quantity: contractSize,
         capitalUsed: capitalRequired,
         margin: capitalRequired,
@@ -308,6 +277,7 @@ export class OrderManager {
         createdAt: new Date().toISOString(),
         status: 'OPEN',
         executionType: 'EXCHANGE_LIVE',
+        executionNote: 'Entry-Only Limit Order on Delta Exchange (No Exchange TP/SL; managed by Auto Close)',
         timeframe: setup.timeframe || config.scanningTimeframe || '1h',
         strategy: setup.strategy || (setup.strategyType === 'MEAN_REV_B' ? 'Strategy B: Mean Reversion' : 'Strategy A: Trend Following'),
         strategyType: setup.strategyType,
@@ -352,12 +322,12 @@ export class OrderManager {
             : {
                 time: new Date().toISOString(),
                 event: 'Limit Order Submitted',
-                details: `Delta limit_order ${orderId} @ $${cleanLimitPrice} (${contractSize} contracts, ${calculatedLeverage}x)`,
+                details: `Delta entry-only limit_order ${orderId} @ $${cleanLimitPrice} (${contractSize} lot(s), ${calculatedLeverage}x)`,
               },
           {
             time: new Date().toISOString(),
-            event: 'SL/TP Attached',
-            details: `SL: $${cleanSl || finalSl} | TP: ${cleanTp ? `$${cleanTp}` : 'Trailing Chandelier + EMA50'}`,
+            event: 'Entry-Only (No Exchange TP/SL)',
+            details: 'No TP or SL order placed on Delta Exchange. Exits managed by Auto Close Order on Exchange.',
           },
         ],
       };
@@ -421,6 +391,15 @@ export class OrderManager {
 
     if (!updated.highestPrice || currentPrice > updated.highestPrice) updated.highestPrice = currentPrice;
     if (!updated.lowestPrice || currentPrice < updated.lowestPrice) updated.lowestPrice = currentPrice;
+
+    // Live exchange / Auto-Close-managed trades do NOT auto-exit on local simulated TP/SL checks
+    if (
+      trade.executionType === 'EXCHANGE_LIVE' ||
+      trade.autoCloseManaged ||
+      ((!trade.tp || trade.tp <= 0) && (!trade.sl || trade.sl <= 0))
+    ) {
+      return { trade: updated };
+    }
 
     // 1. Check Take Profit Hit ONLY if trade.tp > 0
     const hasFixedTp = Number.isFinite(trade.tp) && trade.tp > 0;

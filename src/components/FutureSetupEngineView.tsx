@@ -77,6 +77,35 @@ export interface FutureSetupEngineViewProps {
 
 const ALL_TIMEFRAMES: SetupTimeframe[] = ['15m', '30m', '1h', '4h', '1d'];
 
+const SETUP_WAIT_HOURS: Record<SetupTimeframe, number> = {
+  '15m': 2,
+  '30m': 4,
+  '1h': 12,
+  '4h': 36,
+  '1d': 72,
+};
+
+function getWaitWindowInfo(setup: FutureSetup): { totalHours: number; remainingText: string; isExpiringSoon: boolean } {
+  const tf = (setup.timeframe || '15m') as SetupTimeframe;
+  const totalHours = setup.expiryDurationHours || SETUP_WAIT_HOURS[tf] || 12;
+  const createdMs = setup.createdAt ? new Date(setup.createdAt).getTime() : Date.now();
+  const expiresMs = setup.expiresAt ? new Date(setup.expiresAt).getTime() : createdMs + totalHours * 3600000;
+  const remainingMs = Math.max(0, expiresMs - Date.now());
+  const remHours = Math.floor(remainingMs / 3600000);
+  const remMins = Math.floor((remainingMs % 3600000) / 60000);
+  const remainingText =
+    remainingMs <= 0
+      ? 'Rescanning...'
+      : remHours > 0
+      ? `${remHours}h ${remMins}m left`
+      : `${remMins}m left`;
+  return {
+    totalHours,
+    remainingText,
+    isExpiringSoon: remainingMs > 0 && remainingMs <= 15 * 60000,
+  };
+}
+
 /**
  * Generates a unique composite key based on coin, timeframe, and setup-source
  * Strictly prevents duplicate setup listing and UI card flickering
@@ -639,6 +668,20 @@ const KanbanCard: React.FC<KanbanCardProps> = ({
             direction={s.direction}
           />
         </div>
+        {!['TRIGGERED', 'TRADE OPEN', 'ORDER SUBMITTED'].includes(s.status) && (() => {
+          const wait = getWaitWindowInfo(s);
+          return (
+            <div className="flex items-center justify-between pt-0.5 border-t border-zinc-800/60 text-[10px]">
+              <span className="text-zinc-400 flex items-center gap-1">
+                <Clock className="w-2.5 h-2.5 text-sky-400" />
+                <span>Wait ({wait.totalHours}h):</span>
+              </span>
+              <span className={`font-bold ${wait.isExpiringSoon ? 'text-amber-300' : 'text-sky-300'}`}>
+                {wait.remainingText}
+              </span>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Target Metrics */}
@@ -915,6 +958,20 @@ const SetupCard = React.memo<SetupCardProps>(({
             direction={s.direction}
           />
         </div>
+        {!['TRIGGERED', 'TRADE OPEN', 'ORDER SUBMITTED'].includes(s.status) && (() => {
+          const wait = getWaitWindowInfo(s);
+          return (
+            <div className="flex items-center justify-between text-[11px] pt-1 border-t border-zinc-800/60">
+              <span className="text-zinc-400 flex items-center gap-1">
+                <Clock className="w-3 h-3 text-sky-400" />
+                <span>Valid Wait Window ({s.timeframe || '15m'} = {wait.totalHours}h):</span>
+              </span>
+              <span className={`font-bold ${wait.isExpiringSoon ? 'text-amber-300' : 'text-sky-300'}`}>
+                {wait.remainingText}
+              </span>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Volume Profile Liquidity Indicator at Entry Price */}

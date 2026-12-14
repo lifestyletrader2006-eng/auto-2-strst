@@ -100,11 +100,18 @@ export function createApiRouter(worker: SmartBotWorker): Router {
       await worker.forceLiveSync({ runScan: false });
     }
 
+    const savedCfg = db.getConfig();
+    const maskedSecret = savedCfg.apiSecret
+      ? `${savedCfg.apiSecret.slice(0, 4)}...${savedCfg.apiSecret.slice(-4)}`
+      : '';
+
     res.json({
       success: true,
       config: {
-        ...db.getConfig(),
+        ...savedCfg,
         serverIp: DeltaExchangeClient.getCachedServerIp(),
+        apiSecret: maskedSecret,
+        hasSecret: Boolean(savedCfg.apiSecret),
       },
       status: worker.getStatus(),
       distribution: worker.getPriceChangeDistributionState(),
@@ -372,16 +379,35 @@ export function createApiRouter(worker: SmartBotWorker): Router {
       setups = setups.filter((s) => s.status === 'TRADE OPEN');
     }
     if (filter === 'no_order') {
-      setups = setups.filter((s) => !s.hasOrderPlaced && !['TP HIT', 'SL HIT'].includes(s.status));
-    } else if (filter === 'active_only') {
-      setups = setups.filter((s) => !['TP HIT', 'SL HIT', 'INVALIDATED', 'EXPIRED'].includes(s.status));
+      setups = setups.filter(
+        (s) => !s.hasOrderPlaced && !['TP HIT', 'SL HIT', 'INVALIDATED', 'EXPIRED', 'CLOSED', 'REJECTED'].includes(s.status)
+      );
+    } else if (filter !== 'all') {
+      // By default and for active_only, exclude terminal setups before deduplicating so expired/closed records never hide fresh active setups
+      setups = setups.filter((s) => !['TP HIT', 'SL HIT', 'INVALIDATED', 'EXPIRED', 'CLOSED', 'REJECTED'].includes(s.status));
     }
 
-    // Deduplicate setups strictly by coin: 1 coin = 1 setup
+    const statusPriority = (st: string): number => {
+      if (st === 'TRADE OPEN') return 6;
+      if (st === 'TRIGGERED' || st === 'ORDER SUBMITTED') return 5;
+      if (st === 'TRIGGER APPROACHING') return 4;
+      if (st === 'NEAR SETUP') return 3;
+      if (st === 'WATCHING') return 2;
+      return 1;
+    };
+
+    // Deduplicate setups strictly by coin: 1 coin = 1 setup (preferring highest active priority, then newest)
     const uniqueMap = new Map<string, any>();
     for (const s of setups) {
-      if (s.coin && !uniqueMap.has(s.coin)) {
+      if (!s.coin) continue;
+      const prev = uniqueMap.get(s.coin);
+      if (!prev) {
         uniqueMap.set(s.coin, s);
+      } else {
+        const pDiff = statusPriority(s.status) - statusPriority(prev.status);
+        if (pDiff > 0 || (pDiff === 0 && new Date(s.createdAt).getTime() > new Date(prev.createdAt).getTime())) {
+          uniqueMap.set(s.coin, s);
+        }
       }
     }
     const cleanSetups = Array.from(uniqueMap.values());
@@ -403,12 +429,9 @@ export function createApiRouter(worker: SmartBotWorker): Router {
 
         if (livePrice && livePrice > 0) {
           const lockedPrice = s.entryPrice ?? s.triggerPrice;
-          const isLong = s.direction.includes('BUY') || s.direction.includes('LONG');
-          const remainingDistance = isLong
-            ? Math.max(0, lockedPrice - livePrice)
-            : Math.max(0, livePrice - lockedPrice);
+          const remainingDistance = Math.abs(lockedPrice - livePrice);
           const distancePercent =
-            lockedPrice > 0 ? (Math.abs(lockedPrice - livePrice) / lockedPrice) * 100 : 0;
+            lockedPrice > 0 ? (remainingDistance / lockedPrice) * 100 : 0;
 
           return {
             ...s,
@@ -642,8 +665,8 @@ export function createApiRouter(worker: SmartBotWorker): Router {
     res.json(closeRes);
   });
 
-  // 11g. Auto Close Order on Exchange Settings
-  router.post('/trades/auto-close-settings', (req, res) => {
+  // 11g. Auto Close Order on Exchange Settings (Immediate Live Sync & Evaluation)
+  router.post('/trades/auto-close-settings', async (req, res) => {
     try {
       const {
         enabled,
@@ -662,13 +685,58 @@ export function createApiRouter(worker: SmartBotWorker): Router {
         autoCloseLotSize: lotSize !== undefined ? Math.max(1, Number(lotSize)) : currentConfig.autoCloseLotSize,
       });
 
+      const rulesChanged =
+        updatedConfig.autoCloseOnExchangeEnabled !== currentConfig.autoCloseOnExchangeEnabled ||
+        updatedConfig.autoCloseLotMode !== currentConfig.autoCloseLotMode ||
+        updatedConfig.autoCloseLotSize !== currentConfig.autoCloseLotSize;
+
+      if (rulesChanged) {
+        const openTrades = db.getTrades().filter((t) => t.status === 'OPEN');
+        for (const ot of openTrades) {
+          if (ot.autoClosePartialExecuted) {
+            ot.autoClosePartialExecuted = false;
+            db.saveTrade(ot);
+          }
+        }
+      }
+
+      if (updatedConfig.autoCloseOnExchangeEnabled) {
+        if (worker.hasActiveCredentials()) {
+          await worker.syncPositionsFast().catch(() => {});
+        }
+        const openTradesNow = db.getTrades().filter((t) => t.status === 'OPEN');
+        for (const t of openTradesNow) {
+          await worker.evaluateAutoCloseForTrade(t).catch(() => {});
+        }
+      }
+
       res.json({
         success: true,
-        message: 'Auto Close settings updated successfully',
+        message: 'Auto Close settings updated & live evaluation synced',
         config: updatedConfig,
+        trades: db.getTrades(),
+        status: worker.getStatus(),
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to update auto close settings' });
+    }
+  });
+
+  // 11h. Force Live Exchange Position & Auto-Close Sync
+  router.post('/trades/sync-live', async (req, res) => {
+    try {
+      if (worker.hasActiveCredentials()) {
+        await worker.syncPositionsFast();
+      }
+      const status = worker.getStatus();
+      res.json({
+        success: true,
+        trades: db.getTrades(),
+        status,
+        lastExchangeSyncAt: status.lastExchangeSyncAt,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Live exchange sync failed' });
     }
   });
 

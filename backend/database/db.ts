@@ -315,7 +315,7 @@ export class BotDatabase {
           mergedConfig.apiKey = process.env.DELTA_API_KEY || '';
           mergedConfig.apiSecret = process.env.DELTA_API_SECRET || '';
         }
-        if (!mergedConfig.apiKey || !mergedConfig.apiSecret || !mergedConfig.isConnected) {
+        if (!mergedConfig.apiKey || !mergedConfig.apiSecret) {
           mergedConfig.isConnected = false;
           mergedConfig.isReadMode = true;
           mergedConfig.autoTradeEnabled = false;

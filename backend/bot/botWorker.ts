@@ -744,15 +744,52 @@ export class SmartBotWorker {
     const config = this.db.getConfig();
 
     try {
-      // Strictly gate background exchange sync, PCD, scanning, forensics & arbitrage behind active API connection
-      const canRunExchangeSync =
-        this.client.hasCredentials() && (config.isConnected || this.connectionState === 'CONNECTED');
-
-      if (!canRunExchangeSync) {
-        if (this.connectionState === 'CONNECTED') {
+      // If credentials exist but connection dropped or is unverified, keep retrying testConnection()
+      // automatically every 30s while bot is RUNNING without ever turning off Live Mode or Auto-Trade.
+      const hasCreds = this.client.hasCredentials();
+      if (!hasCreds) {
+        if (this.connectionState !== 'DISCONNECTED') {
           this.connectionState = 'DISCONNECTED';
         }
         return;
+      }
+
+      const canRunExchangeSync = config.isConnected || this.connectionState === 'CONNECTED';
+      if (!canRunExchangeSync) {
+        if (this.botStatus === 'RUNNING') {
+          const shouldRetryAuth = Date.now() - this.lastAuthCheckTime > 30000 || this.lastAuthCheckTime === 0;
+          if (shouldRetryAuth) {
+            this.lastAuthCheckTime = Date.now();
+            const reconnectTest = await this.client.testConnection();
+            if (reconnectTest.success) {
+              this.connectionState = 'CONNECTED';
+              this.lastAuthError = '';
+              this.lastPingMs = reconnectTest.latencyMs || 120;
+              this.db.updateConfig({ isConnected: true, authError: undefined });
+              if (reconnectTest.balanceSummary && reconnectTest.balanceSummary.length > 0) {
+                const pos = reconnectTest.balanceSummary.filter((b) => b.available > 0 || b.total > 0);
+                const prime = pos.find((b) => ['USDT', 'USD', 'INR'].includes(b.asset)) || pos[0];
+                if (prime && (prime.available > 0 || prime.total > 0)) {
+                  this.cachedAvailableBalance = prime.available || prime.total;
+                }
+              }
+              console.log('[SmartBotWorker] Auto-reconnected to Delta Exchange. Preserved Live Mode & Auto-Trade settings.');
+            } else {
+              const errMsg = reconnectTest.error || 'Authentication signature or IP restriction error';
+              const changed = this.connectionState !== 'ERROR' || this.lastAuthError !== errMsg || config.isConnected;
+              this.connectionState = 'ERROR';
+              this.lastAuthError = errMsg;
+              if (changed || config.authError !== errMsg) {
+                this.db.updateConfig({ isConnected: false, authError: errMsg });
+              }
+              return;
+            }
+          } else {
+            return;
+          }
+        } else {
+          return;
+        }
       }
 
       // 1. Refresh Delta instruments / products every 10 minutes
@@ -797,10 +834,13 @@ export class SmartBotWorker {
           this.lastAuthCheckTime = Date.now();
           const connTest = await this.client.testConnection();
           if (connTest.success) {
+            const latestCfg = this.db.getConfig();
             this.connectionState = 'CONNECTED';
             this.lastAuthError = '';
             this.lastPingMs = connTest.latencyMs || 120;
-            this.db.updateConfig({ isConnected: true, authError: undefined });
+            if (!latestCfg.isConnected || latestCfg.authError) {
+              this.db.updateConfig({ isConnected: true, authError: undefined });
+            }
 
             // Update balance cache from testConnection if present
             if (connTest.balanceSummary && connTest.balanceSummary.length > 0) {
@@ -811,18 +851,20 @@ export class SmartBotWorker {
               }
             }
           } else {
+            const wasConnected = this.connectionState === 'CONNECTED';
+            const errMsg = connTest.error || 'Authentication signature or IP restriction error';
             this.connectionState = 'ERROR';
-            this.lastAuthError = connTest.error || 'Authentication signature or IP restriction error';
+            this.lastAuthError = errMsg;
             const currentCfg = this.db.getConfig();
-            const shouldDisarm = currentCfg.autoTradeEnabled || !currentCfg.isReadMode;
-            if (shouldDisarm) {
-              console.warn(`[SmartBotWorker] Delta Exchange connection issue (${this.lastAuthError}). Switching to Read-Only simulation mode for safety.`);
+            if (wasConnected) {
+              console.warn(`[SmartBotWorker] Delta Exchange connection issue (${errMsg}). Keeping Live Mode & Auto-Trade settings unchanged and retrying auto-reconnect.`);
             }
-            this.db.updateConfig({
-              isConnected: false,
-              authError: this.lastAuthError,
-              ...(shouldDisarm ? { autoTradeEnabled: false, isReadMode: true } : {}),
-            });
+            if (currentCfg.isConnected || currentCfg.authError !== errMsg) {
+              this.db.updateConfig({
+                isConnected: false,
+                authError: errMsg,
+              });
+            }
           }
         }
 

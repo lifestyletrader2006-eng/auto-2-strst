@@ -1330,5 +1330,84 @@ test('20. Uniform Lot Size Across All Coins (BTC / ETH / SOL) & Manual Leverage 
   }
 });
 
+test('21. Live Mode & Auto-Trade Stay ON Across Connection Errors, Auto-Reconnect & Restart', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-persist-live-'));
 
+  // 1) Save Live Mode + Auto-Trade ON with credentials, then simulate temporary isConnected: false on disk
+  const db1 = new BotDatabase(tmpDir);
+  db1.updateConfig(
+    makeBaseConfig({
+      apiKey: 'TEST_KEY_12345',
+      apiSecret: 'TEST_SECRET_67890',
+      environment: 'india',
+      isConnected: false,
+      isReadMode: false,
+      autoTradeEnabled: true,
+      paperMode: false,
+    })
+  );
 
+  // Reloading DB with valid credentials MUST preserve isReadMode=false and autoTradeEnabled=true
+  const db2 = new BotDatabase(tmpDir);
+  const reloadedCfg = db2.getConfig();
+  assert.equal(reloadedCfg.isReadMode, false, 'Restart with credentials must preserve Live Mode (isReadMode=false)');
+  assert.equal(reloadedCfg.autoTradeEnabled, true, 'Restart with credentials must preserve Auto-Trade ON');
+
+  // 2) Reloading DB with EMPTY credentials must safely default back to Read-Only & Auto-Trade OFF
+  const tmpEmptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-empty-creds-'));
+  const dbEmpty1 = new BotDatabase(tmpEmptyDir);
+  dbEmpty1.updateConfig(
+    makeBaseConfig({
+      apiKey: '',
+      apiSecret: '',
+      isConnected: false,
+      isReadMode: false,
+      autoTradeEnabled: true,
+    })
+  );
+  const dbEmpty2 = new BotDatabase(tmpEmptyDir);
+  assert.equal(dbEmpty2.getConfig().isReadMode, true);
+  assert.equal(dbEmpty2.getConfig().autoTradeEnabled, false);
+
+  // 3) Worker runLoopCycle(): transient auth failure must NOT turn off Live Mode or Auto-Trade,
+  // and subsequent recovery MUST auto-reconnect seamlessly
+  db2.updateConfig({ isConnected: true, isReadMode: false, autoTradeEnabled: true });
+  const worker = new SmartBotWorker(db2);
+  (worker as any).botStatus = 'RUNNING';
+  const client = worker.getClient() as any;
+
+  let shouldFailAuth = true;
+  client.getProducts = async () => ({ products: [btcProduct], latencyMs: 10 });
+  client.getTickers = async () => ({ tickers: [makeTicker('BTCUSD', 65000)], latencyMs: 10 });
+  client.getBalances = async () => ({ balances: [], latencyMs: 10 });
+  client.getPositions = async () => ({ positions: [], latencyMs: 10 });
+  client.testConnection = async () =>
+    shouldFailAuth
+      ? { success: false, error: 'Temporary timeout (HTTP 503)' }
+      : { success: true, latencyMs: 25, balanceSummary: [{ asset: 'USD', available: 1000, total: 1000 }] };
+  (worker as any).syncPositionsFast = async () => {};
+  (worker as any).scanAndCreateSetups = async () => {};
+  (worker as any).runMoveForensicsScan = async () => {};
+  (worker as any).scanArbitrage = async () => {};
+  (worker as any).lastAuthCheckTime = 0;
+
+  await (worker as any).runLoopCycle();
+  assert.equal(worker.getStatus().isConnected, false);
+  assert.equal(db2.getConfig().isReadMode, false, 'Connection failure must NEVER switch bot to Read-Only Mode');
+  assert.equal(db2.getConfig().autoTradeEnabled, true, 'Connection failure must NEVER turn off Auto-Trade');
+
+  // Now simulate Delta returning online while config.isConnected is still false in DB
+  shouldFailAuth = false;
+  (worker as any).lastAuthCheckTime = 0;
+  await (worker as any).runLoopCycle();
+  assert.equal(worker.getStatus().isConnected, true, 'Worker must auto-reconnect automatically once Delta responds');
+  assert.equal(db2.getConfig().isConnected, true);
+  assert.equal(db2.getConfig().isReadMode, false, 'Live Mode must remain ON after auto-reconnect');
+  assert.equal(db2.getConfig().autoTradeEnabled, true, 'Auto-Trade must remain ON after auto-reconnect');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  fs.rmSync(tmpEmptyDir, { recursive: true, force: true });
+});

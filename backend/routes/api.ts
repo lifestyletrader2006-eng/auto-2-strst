@@ -167,11 +167,11 @@ export function createApiRouter(worker: SmartBotWorker): Router {
       db.updateConfig({
         isConnected: false,
         authError: result.error,
-        autoTradeEnabled: false,
-        isReadMode: true,
       });
       worker.setConnectionState('ERROR');
-      worker.clearSessionData();
+      if (!cleanKey || !cleanSecret) {
+        worker.clearSessionData();
+      }
       db.logError({
         severity: 'ERROR',
         module: 'API',
